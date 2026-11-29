@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <future>
 #include <map>
@@ -126,6 +127,44 @@ TEST_F(AgentRequestTest, CallbackMaySendTheNextRequest) {
   ASSERT_TRUE(client->Answer(2, 9));
   EXPECT_EQ(answers, std::vector<int>{9});
   EXPECT_FALSE(call.pending());
+}
+
+TEST_F(AgentRequestTest, RejectedWritesBackOffIndependentlyAndKeepTheQueueHead) {
+  RetryingRequest<FakeClient> fleet;
+  auto fleet_client = std::make_shared<FakeClient>();
+  std::deque<int> tasks{7, 8};
+  double now = 10.0;
+  const auto flush_task = [&] {
+    if (!tasks.empty() && call.ReadyToSend(now)) {
+      call.Send(client, std::make_shared<int>(tasks.front()), [&](const auto& result) {
+        if (*result) {
+          tasks.pop_front();
+        } else {
+          call.DeferRejectedWrite(now);
+        }
+      }, now);
+    }
+  };
+  flush_task();
+  ASSERT_TRUE(client->Answer(1, 0));
+  EXPECT_EQ(tasks.front(), 7);
+  EXPECT_TRUE(fleet.ReadyToSend(now));
+  fleet.Send(fleet_client, request, [&](const auto&) { fleet.DeferRejectedWrite(now); }, now);
+  now = 10.25;
+  ASSERT_TRUE(fleet_client->Answer(1, 0));
+  flush_task();
+  ASSERT_EQ(client->requests.size(), 1U);
+  now = 10.5;
+  EXPECT_FALSE(fleet.ReadyToSend(now));
+  flush_task();
+  ASSERT_EQ(*client->requests.at(1), 7);
+  ASSERT_TRUE(client->Answer(2, 1));
+  flush_task();
+  ASSERT_EQ(*client->requests.at(2), 8);
+  ASSERT_TRUE(client->Answer(3, 1));
+  EXPECT_TRUE(tasks.empty());
+  now = 10.75;
+  EXPECT_TRUE(fleet.ReadyToSend(now));
 }
 
 }  // namespace

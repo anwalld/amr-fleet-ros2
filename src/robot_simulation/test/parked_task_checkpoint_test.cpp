@@ -4,6 +4,14 @@
 #include <gtest/gtest.h>
 
 namespace robot_simulation {
+
+struct ParkedTaskCheckpointStoreTestAccess {
+  static bool SyncRelative(ParkedTaskCheckpointStore& store) {
+    store.checkpoint_ = "parked";
+    return store.SyncDirectory();
+  }
+};
+
 namespace {
 
 class ParkedTaskCheckpointTest : public testing::Test {
@@ -26,6 +34,22 @@ class ParkedTaskCheckpointTest : public testing::Test {
   std::filesystem::path scratch_;
   std::filesystem::path checkpoint_;
 };
+
+TEST_F(ParkedTaskCheckpointTest, SyncsCurrentDirectoryForCheckpointWithNoParent) {
+  ParkedTaskCheckpointStore store;
+  struct RestoreCurrentPath {
+    const std::filesystem::path original = std::filesystem::current_path();
+    ~RestoreCurrentPath() {
+      std::error_code error;
+      std::filesystem::current_path(original, error);
+    }
+  } restore;
+  std::error_code error;
+  std::filesystem::current_path(scratch_, error);
+  ASSERT_FALSE(error);
+  const bool synced = ParkedTaskCheckpointStoreTestAccess::SyncRelative(store);
+  EXPECT_TRUE(synced);
+}
 
 TEST_F(ParkedTaskCheckpointTest, ExclusiveOwnerAndRestart) {
   using Start = ParkedTaskCheckpointStore::Start;
@@ -81,6 +105,33 @@ TEST_F(ParkedTaskCheckpointTest, TruncatedRecordNeverRecovers) {
   ASSERT_EQ(store.Open(checkpoint_), Start::kFresh);
   std::ofstream(checkpoint_ / "parked") << "parked-task-v2\nrobot_1 rolling task";
   EXPECT_FALSE(store.Read());
+}
+
+TEST_F(ParkedTaskCheckpointTest, RefusesDraftSymlinkWithoutChangingCommittedRecord) {
+  ParkedTaskCheckpointStore store;
+  ASSERT_EQ(store.Open(checkpoint_), ParkedTaskCheckpointStore::Start::kFresh);
+  ParkedTaskCheckpoint value{};
+  value.robot_id = "robot_1";
+  value.mode = "rolling";
+  value.task_id = "committed";
+  value.station = "park_1";
+  value.execution = 1;
+  value.stop_revision = 2;
+  value.latest_revision = 2;
+  value.resources.insert("route_node:park_1");
+  value.traffic_authority = "traffic-endpoint";
+  ASSERT_TRUE(store.Save(value));
+  const auto committed = checkpoint_ / "parked";
+  std::filesystem::create_symlink(committed, checkpoint_ / "parked.new");
+  value.task_id = "replacement";
+  EXPECT_FALSE(store.Save(value));
+  const auto restored = store.Read();
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(restored->task_id, "committed");
+  std::filesystem::remove(checkpoint_ / "parked.new");
+  ASSERT_TRUE(store.Save(value));
+  ASSERT_TRUE(store.Invalidate());
+  EXPECT_FALSE(std::filesystem::exists(committed));
 }
 
 }  // namespace

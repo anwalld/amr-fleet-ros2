@@ -14,6 +14,26 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+NIGHTLY_LOCK_FILE="${HOME}/.robot-nightly.lock"
+check_nightly_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  if [[ "${ROBOT_NIGHTLY_LOCK_HELD:-0}" == "1" ]]; then
+    if [[ ! "${ROBOT_NIGHTLY_LOCK_OWNER:-}" =~ ^[0-9]+$ ]] || ! kill -0 "${ROBOT_NIGHTLY_LOCK_OWNER}" 2>/dev/null; then
+      echo "拒绝运行：ROBOT_NIGHTLY_LOCK_HELD=1 但 ROBOT_NIGHTLY_LOCK_OWNER 无效或进程未存活" >&2
+      exit 1
+    fi
+    if flock -n "${NIGHTLY_LOCK_FILE}" true 2>/dev/null; then
+      echo "拒绝运行：ROBOT_NIGHTLY_LOCK_HELD=1 但未检测到有效夜跑锁 ${NIGHTLY_LOCK_FILE}" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  if [[ -e "${NIGHTLY_LOCK_FILE}" ]] && ! flock -n "${NIGHTLY_LOCK_FILE}" true 2>/dev/null; then
+    echo "拒绝运行：检测到正式夜跑正在持有锁 ${NIGHTLY_LOCK_FILE}" >&2
+    exit 1
+  fi
+}
+check_nightly_lock
 ROBOTS="${1:?robots}"
 MINUTES="${2:?minutes}"
 MODE="${3:?mode}"
@@ -36,6 +56,7 @@ setsid ros2 launch robot_bringup fleet_sim.launch.py \
   traffic_deadlock_resolution_enabled:="${DEADLOCK_RESOLUTION}" \
   >>"${OUT_DIR}/launch.log" 2>&1 < /dev/null &
 LAUNCH_PGID=$!
+LAUNCH_REAPED=0
 
 TILDE="~"  # 写进 meta.source 时把家目录缩写成 ~
 CAPTURE_PID=""
@@ -59,12 +80,56 @@ stop_capture() {
   kill -KILL "${CAPTURE_PID}" 2>/dev/null
   CAPTURE_PID=""
 }
+# launch 是本脚本的直接子进程，先判定它是否已经退出，再标记主动关栈。
+launch_exited_early() {
+  if kill -0 "${LAUNCH_PGID}" 2>/dev/null; then
+    return 1
+  fi
+  local launch_rc=0
+  wait "${LAUNCH_PGID}" || launch_rc=$?
+  LAUNCH_REAPED=1
+  echo "[stress] ros2 launch exited before shutdown rc=${launch_rc}" >> "${OUT_DIR}/launch.log"
+  return 0
+}
+
 # shellcheck disable=SC2329  # 由 trap 调用
 cleanup() {
+  local rc=$?
+  local launch_rc=0
+  local step
   stop_capture
+  if launch_exited_early && (( rc == 0 )); then
+    rc=1
+  fi
   echo "[stress] stopping stack" >> "${OUT_DIR}/launch.log"
-  kill -INT -- "-${LAUNCH_PGID}" 2>/dev/null; sleep 3
-  kill -KILL -- "-${LAUNCH_PGID}" 2>/dev/null
+  # launch 首进程退出后，同一进程组中仍可能有节点存活。
+  if kill -0 -- "-${LAUNCH_PGID}" 2>/dev/null; then
+    kill -INT -- "-${LAUNCH_PGID}" 2>/dev/null
+    for ((step=0; step<20; step++)); do
+      kill -0 -- "-${LAUNCH_PGID}" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 -- "-${LAUNCH_PGID}" 2>/dev/null &&
+        kill -KILL -- "-${LAUNCH_PGID}" 2>/dev/null; then
+      echo "[stress] ros2 launch group killed after SIGINT timeout" >> "${OUT_DIR}/launch.log"
+      if (( rc == 0 )); then
+        rc=1
+      fi
+    fi
+  fi
+  if (( ! LAUNCH_REAPED )); then
+    wait "${LAUNCH_PGID}" || launch_rc=$?
+    LAUNCH_REAPED=1
+    echo "[stress] ros2 launch shutdown rc=${launch_rc}" >> "${OUT_DIR}/launch.log"
+  fi
+  if (( launch_rc == 137 )); then
+    echo "[stress] ros2 launch killed rc=${launch_rc}" >> "${OUT_DIR}/launch.log"
+    if (( rc == 0 )); then
+      rc=1
+    fi
+  fi
+  echo "fleet traffic stress (${ROBOTS} robots, ${MINUTES} min, ${MODE}, ${NETWORK}) rc=${rc} -> ${OUT_DIR}"
+  exit "${rc}"
 }
 trap cleanup EXIT
 
@@ -72,7 +137,7 @@ trap cleanup EXIT
 deadline=$((SECONDS + 90))
 until timeout 15 ros2 service type /v2/submit_order >/dev/null 2>&1 && \
       timeout 15 ros2 service type /v2/request_route_segment >/dev/null 2>&1; do
-  if (( SECONDS >= deadline )); then
+  if ! kill -0 "${LAUNCH_PGID}" 2>/dev/null || (( SECONDS >= deadline )); then
     echo "mission runner did not start" >&2
     exit 2
   fi
@@ -85,5 +150,4 @@ python3 "${SCRIPT_DIR}/fleet_traffic_stress.py" \
   2>&1 | tee "${OUT_DIR}/stress.log"
 rc=${PIPESTATUS[0]}
 uptime >>"${OUT_DIR}/stress.log"
-echo "fleet traffic stress (${ROBOTS} robots, ${MINUTES} min, ${MODE}, ${NETWORK}) rc=${rc} -> ${OUT_DIR}"
 exit "${rc}"

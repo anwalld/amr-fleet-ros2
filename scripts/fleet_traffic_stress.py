@@ -65,6 +65,38 @@ DEADLOCK_COUNTERS = ("deadlock_count", "reroute_count", "backoff_count", "pause_
                      "resolved_count")
 
 
+class TopicFreshness:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.started_at = None
+        self.traffic_at = None
+        self.odom_at = {}
+
+    def start(self):
+        self.started_at = self.clock()
+
+    def on_traffic(self):
+        self.traffic_at = self.clock()
+
+    def on_odom(self, robot):
+        self.odom_at[robot] = self.clock()
+
+    def failures(self):
+        if self.started_at is None:
+            return []
+        now = self.clock()
+        newest_traffic = self.started_at
+        if self.traffic_at is not None:
+            newest_traffic = max(newest_traffic, self.traffic_at)
+        newest_odom = max(self.started_at, max(self.odom_at.values(), default=self.started_at))
+        failures = []
+        if now - newest_traffic >= 15.0:
+            failures.append("/traffic/state had no callbacks for 15 seconds")
+        if now - newest_odom >= 15.0:
+            failures.append("all vehicle odom topics had no callbacks for 15 seconds")
+        return failures
+
+
 class Stress(Node):
     def __init__(self, args):
         super().__init__("fleet_traffic_stress")
@@ -73,6 +105,8 @@ class Stress(Node):
         self.rng = random.Random(args.seed)
         self.poses = {}
         self.traffic = None
+        self.freshness = TopicFreshness()
+        self.sampling_failed = False
         self.tasks = []
         self.violations = []
         self.pending_orders = []
@@ -164,9 +198,11 @@ class Stress(Node):
 
     # ------------------------------------------------------------ callbacks
     def on_odom(self, robot, msg):
+        self.freshness.on_odom(robot)
         self.poses[robot] = (msg.pose.pose.position.x, msg.pose.pose.position.y)
 
     def on_traffic(self, msg):
+        self.freshness.on_traffic()
         self.traffic = msg
         if self.start is None:
             return
@@ -333,6 +369,12 @@ class Stress(Node):
     def log_row(self):
         if self.start is None:
             return
+        failures = self.freshness.failures()
+        for detail in failures:
+            self.violation("topic_stale", detail)
+        if failures:
+            self.sampling_failed = True
+            return
         t = self.traffic
         row = [round(time.time() - self.start, 2), self.args.mode, len(self.robots),
                len(t.resource_ids) if t else 0, len(t.waiting_robot_ids) if t else 0,
@@ -351,13 +393,14 @@ class Stress(Node):
             self.get_logger().error("fleet agents did not become ready")
             return 2
         self.start = time.time()
+        self.freshness.start()
         self.end = self.start + self.args.minutes * 60.0
         # 死锁计数以压测开始时为零点（就绪阶段的计数不算）。
         self.counters_at_start = None
         self.get_logger().info(
             f"stress start: robots={len(self.robots)} mode={self.args.mode} "
             f"minutes={self.args.minutes}")
-        while rclpy.ok() and time.time() < self.end:
+        while rclpy.ok() and not self.sampling_failed and time.time() < self.end:
             rclpy.spin_once(self, timeout_sec=0.1)
         return self.finish()
 

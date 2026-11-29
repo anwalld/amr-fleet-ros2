@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace robot_simulation {
@@ -25,8 +26,15 @@ class RetryingRequest {
 
   bool pending() const { return static_cast<bool>(request_); }
 
+  bool ReadyToSend(const double now_s) const {
+    return !pending() && (!retry_at_s_ || now_s >= *retry_at_s_);
+  }
+
+  void DeferRejectedWrite(const double now_s) { retry_at_s_ = now_s + 0.5; }
+
   void Cancel() {
     ++generation_;
+    retry_at_s_.reset();
     if (request_ && client_) {
       client_->remove_pending_request(request_id_);
     }
@@ -35,6 +43,7 @@ class RetryingRequest {
   }
 
   void Send(std::shared_ptr<ClientT> client, Request request, Callback on_done, const double now_s) {
+    retry_at_s_.reset();
     client_ = std::move(client);
     request_ = std::move(request);
     on_done_ = std::move(on_done);
@@ -89,6 +98,7 @@ class RetryingRequest {
   Request request_;
   Callback on_done_;
   double sent_s_ = 0.0;
+  std::optional<double> retry_at_s_;
   std::int64_t request_id_ = 0;
   std::uint64_t generation_ = 0;
 };

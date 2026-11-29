@@ -8,9 +8,12 @@
 """
 import re
 import sys
+from pathlib import Path
 
 STOP_MARKER = "[stress] stopping stack"
 SIGNAL_LINE = "signal_handler(SIGINT/SIGTERM)"
+LAUNCH_FAILURE = re.compile(r"^\[stress\] ros2 launch (?:exited before shutdown|killed) rc=\d+$")
+WRAPPER_KILLED = re.compile(r"\bKilled[ \t]+(?:setsid[ \t]+)?(?:\S*/)?ros2[ \t]+launch(?:\s|$)")
 EXIT_LINE = re.compile(
     r"\[([^\[\]]+)\]: process has (died \[.*?exit code (-?\d+)|finished cleanly)")
 
@@ -31,6 +34,18 @@ def early_exits(lines):
     return exits
 
 
+def exit_issues(lines, wrapper_lines=()):
+    issues = early_exits(lines)
+    issues.extend(line for line in lines if LAUNCH_FAILURE.search(line))
+    stop = next((i for i, line in enumerate(lines) if STOP_MARKER in line), None)
+    if stop is not None and not any(
+        "signal_handler" in line or "finished cleanly" in line for line in lines[stop + 1:]
+    ):
+        issues.append("no clean shutdown acknowledgement after stopping stack")
+    issues.extend(line for line in wrapper_lines if WRAPPER_KILLED.search(line))
+    return issues
+
+
 def main():
     try:
         with open(sys.argv[1], errors="replace") as log:
@@ -41,7 +56,15 @@ def main():
     if not any(lines):
         print("launch.log empty")
         return 2
-    exits = early_exits(lines)
+    wrapper = Path(sys.argv[1]).with_name("wrapper.log")
+    try:
+        wrapper_lines = wrapper.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        wrapper_lines = []
+    except OSError as error:
+        print(f"wrapper.log unreadable: {error.strerror}")
+        return 2
+    exits = exit_issues(lines, wrapper_lines)
     for item in exits:
         print(item)
     return 1 if exits else 0

@@ -100,4 +100,19 @@ TEST(AgentLeaseTest, RestoringReconciledResourcesReplacesHeldResourcesAndClearsT
   EXPECT_TRUE(tracker.held_leases().empty());
 }
 
+TEST(AgentLeaseTest, InvalidNewEpochPreservesHeldPendingAndRevisionState) {
+  AgentLeaseTracker tracker;
+  ASSERT_TRUE(tracker.AcceptRequestResponse(7, true, {"held", "released"}, {4, 5}));
+  tracker.QueueRelease({"released"});
+  EXPECT_FALSE(tracker.AcceptRequestResponse(8, true, {"new"}, {0}));
+  EXPECT_TRUE(tracker.CanHintGrant(7));
+  ASSERT_EQ(tracker.held_leases().size(), 1U);
+  EXPECT_EQ(tracker.held_leases().at("held").revision, 4U);
+  EXPECT_FALSE(tracker.AcceptRequestResponse(7, true, {"held"}, {3}));
+  EXPECT_EQ(tracker.pending_releases().at("released").revision, 5U);
+  ASSERT_TRUE(tracker.AcceptRequestResponse(8, true, {"new"}, {1}));
+  EXPECT_FALSE(tracker.CanHintGrant(7));
+  EXPECT_EQ(tracker.pending_releases().at("released").revision, 5U);
+}
+
 }  // namespace robot_simulation

@@ -56,32 +56,24 @@ class AgentLeaseTracker {
     if (!CanHintGrant(epoch)) {
       return false;
     }
-    if (epoch != active_service_epoch_) {
-      if (active_service_epoch_ != 0U) {
-        retired_service_epochs_.insert(active_service_epoch_);
-        ClearHeld();
+    auto next = *this;
+    if (epoch != next.active_service_epoch_) {
+      if (next.active_service_epoch_ != 0U) {
+        next.retired_service_epochs_.insert(next.active_service_epoch_);
+        next.ClearHeld();
       }
-      active_service_epoch_ = epoch;
-      max_revision_in_epoch_.clear();
+      next.active_service_epoch_ = epoch;
+      next.max_revision_in_epoch_.clear();
     }
-    if (!granted) {
-      return true;
-    }
-    if (ids.empty() || ids.size() != revisions.size()) {
+    if (granted && !next.RecordValidatedGrants(ids, revisions)) {
       return false;
     }
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-      const auto& id = ids[i];
-      const auto revision = revisions[i];
-      const auto known = MaxSeenRevision(id);
-      if (revision == 0U || revision < known ||
-          (revision == known && (held_.count(id) == 0 || pending_releases_.count(id) != 0))) {
-        return false;
-      }
-    }
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-      RecordLease(ids[i], revisions[i]);
-    }
+    using std::swap;
+    swap(active_service_epoch_, next.active_service_epoch_);
+    swap(retired_service_epochs_, next.retired_service_epochs_);
+    swap(max_revision_in_epoch_, next.max_revision_in_epoch_);
+    swap(held_, next.held_);
+    swap(held_leases_, next.held_leases_);
     return true;
   }
 
@@ -118,6 +110,26 @@ class AgentLeaseTracker {
   }
 
  private:
+  bool RecordValidatedGrants(
+      const std::vector<std::string>& ids, const std::vector<std::uint64_t>& revisions) {
+    if (ids.empty() || ids.size() != revisions.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      const auto& id = ids[i];
+      const auto revision = revisions[i];
+      const auto known = MaxSeenRevision(id);
+      if (revision == 0U || revision < known ||
+          (revision == known && (held_.count(id) == 0 || pending_releases_.count(id) != 0))) {
+        return false;
+      }
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      RecordLease(ids[i], revisions[i]);
+    }
+    return true;
+  }
+
   std::uint64_t MaxSeenRevision(const std::string& id) const {
     const auto found = max_revision_in_epoch_.find(id);
     return found == max_revision_in_epoch_.end() ? 0U : found->second;

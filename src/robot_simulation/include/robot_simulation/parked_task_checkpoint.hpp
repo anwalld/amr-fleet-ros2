@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -86,7 +88,7 @@ class ParkedTaskCheckpointStore {
     }
     auto draft = checkpoint_;
     draft += ".new";
-    std::ofstream out(draft, std::ios::trunc);
+    std::ostringstream out;
     out << "parked-task-v3\n" << std::quoted(value.robot_id) << ' '
         << std::quoted(value.mode) << ' ' << std::quoted(value.task_id) << ' '
         << std::quoted(value.station) << ' ' << std::quoted(value.exit_station) << '\n'
@@ -109,13 +111,30 @@ class ParkedTaskCheckpointStore {
         out << std::quoted(station) << '\n';
       }
     }
-    out.close();
-    if (!out) {
+    const auto contents = out.str();
+    const int fd = open(draft.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      return false;
+    }
+    std::size_t offset = 0;
+    while (offset < contents.size()) {
+      const auto written = write(fd, contents.data() + offset, contents.size() - offset);
+      if (written < 0 && errno == EINTR) {
+        continue;
+      }
+      if (written <= 0) {
+        break;
+      }
+      offset += static_cast<std::size_t>(written);
+    }
+    const bool synced = offset == contents.size() && fsync(fd) == 0;
+    const bool closed = close(fd) == 0;
+    if (!synced || !closed) {
       return false;
     }
     std::error_code error;
     std::filesystem::rename(draft, checkpoint_, error);
-    return !error;
+    return !error && SyncDirectory();
   }
 
   std::optional<ParkedTaskCheckpoint> Read() const {
@@ -183,10 +202,22 @@ class ParkedTaskCheckpointStore {
     }
     std::error_code error;
     std::filesystem::remove(checkpoint_, error);
-    return !error;
+    return !error && SyncDirectory();
   }
 
  private:
+  friend struct ParkedTaskCheckpointStoreTestAccess;
+  bool SyncDirectory() const {
+    const auto parent = checkpoint_.parent_path();
+    const int fd = open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+      return false;
+    }
+    const bool synced = fsync(fd) == 0;
+    const bool closed = close(fd) == 0;
+    return synced && closed;
+  }
+
   int lock_fd_ = -1;
   std::filesystem::path checkpoint_;
 };

@@ -3,6 +3,7 @@
 
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,9 +29,210 @@ import dagu_nightly_evidence
 import external_callback_outbox
 import facility_plc_file_adapter
 import rest_api_gateway
+import stress_process_exits
 import vda5050_file_bridge
 import vda5050_instant_action_bridge
 import vda5050_mqtt_mock_bridge
+
+
+
+class FleetStressTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Isolate the ROS imports so callback timing can run on a host without ROS.
+        exports = {
+            "rclpy": (),
+            "rclpy.node": ("Node",),
+            "rclpy.qos": ("QoSProfile", "ReliabilityPolicy"),
+            "nav_msgs.msg": ("Odometry",),
+            "std_msgs.msg": ("String",),
+            "robot_interfaces_business.srv": ("SubmitOrder",),
+            "robot_interfaces_fleet.srv": ("ListFleetRobots",),
+            "robot_interfaces_mission.msg": ("TrafficState", "TrafficYield"),
+            "robot_interfaces_mission.srv": ("ListStationRoutes", "ListStations"),
+        }
+        modules = {}
+        for module_name, names in exports.items():
+            module = types.ModuleType(module_name)
+            for name in names:
+                setattr(module, name, object)
+            modules[module_name] = module
+        spec = importlib.util.spec_from_file_location(
+            "offline_fleet_traffic_stress", SCRIPTS_DIR / "fleet_traffic_stress.py")
+        cls.stress = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, modules):
+            spec.loader.exec_module(cls.stress)
+
+    def test_topics_are_measured_from_running_and_any_odom_is_enough(self):
+        now = [20.0]
+        freshness = self.stress.TopicFreshness(lambda: now[0])
+        freshness.on_odom("robot_1")
+        freshness.on_odom("robot_2")
+        freshness.on_traffic()
+        now[0] = 60.0
+        freshness.start()
+        now[0] = 74.9
+        self.assertEqual(freshness.failures(), [])
+        freshness.on_traffic()
+        freshness.on_odom("robot_2")
+        now[0] = 75.0
+        self.assertEqual(freshness.failures(), [])
+        freshness.on_traffic()
+        now[0] = 89.9
+        self.assertEqual(freshness.failures(), ["all vehicle odom topics had no callbacks for 15 seconds"])
+
+    def test_sampling_records_traffic_failure_without_reusing_cached_row(self):
+        now = [100.0]
+        freshness = self.stress.TopicFreshness(lambda: now[0])
+        freshness.start()
+        node = object.__new__(self.stress.Stress)
+        node.start = 100.0
+        node.freshness = freshness
+        node.state_csv = mock.Mock()
+        node.violation = mock.Mock()
+        node.sampling_failed = False
+        now[0] = 115.0
+        freshness.on_odom("robot_1")
+        node.log_row()
+        self.assertTrue(node.sampling_failed)
+        node.violation.assert_called_once_with(
+            "topic_stale", "/traffic/state had no callbacks for 15 seconds")
+        node.state_csv.writerow.assert_not_called()
+
+    def test_exit_detection_reports_missing_ack_and_only_launch_kills(self):
+        stop = stress_process_exits.STOP_MARKER
+        clean = "[INFO] [runner-1]: process has finished cleanly [pid 7]"
+        self.assertEqual(stress_process_exits.exit_issues([stop, clean]), [])
+        self.assertEqual(stress_process_exits.exit_issues([stop, "signal_handler(SIGINT/SIGTERM)"]), [])
+        self.assertEqual(stress_process_exits.exit_issues([clean]), ["runner-1 exit=0"])
+        self.assertEqual(stress_process_exits.exit_issues([stop]), [
+            "no clean shutdown acknowledgement after stopping stack"])
+        own_diagnosis = "[stress] ros2 launch exited before shutdown rc=137"
+        unrelated = "wrapper.sh: line 7: 17 Killed python3 console_capture.py"
+        launch = "wrapper.sh: line 7: 42 Killed setsid /opt/ros/jazzy/bin/ros2 launch robot_bringup fleet_sim.launch.py"
+        self.assertEqual(
+            stress_process_exits.exit_issues([own_diagnosis, stop, clean], [unrelated, launch]),
+            [own_diagnosis, launch])
+
+    def test_stress_lock_requires_both_live_owner_and_held_lock(self):
+        script = SCRIPTS_DIR / "run_fleet_traffic_stress.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / ".robot-nightly.lock"
+            lock.touch()
+            flock = root / "flock"
+            flock.write_text('#!/bin/bash\nexit "${FAKE_FLOCK_RC}"\n')
+            flock.chmod(0o755)
+            base_env = dict(os.environ, HOME=tmp, PATH=f"{tmp}:{os.environ['PATH']}")
+            base_env.pop("ROBOT_NIGHTLY_LOCK_HELD", None)
+            base_env.pop("ROBOT_NIGHTLY_LOCK_OWNER", None)
+
+            def run(flock_rc, held=None, owner=None):
+                env = dict(base_env, FAKE_FLOCK_RC=str(flock_rc))
+                if held is not None:
+                    env["ROBOT_NIGHTLY_LOCK_HELD"] = held
+                    env["ROBOT_NIGHTLY_LOCK_OWNER"] = str(owner)
+                return subprocess.run(["bash", str(script)], env=env, capture_output=True,
+                                      text=True, check=False, timeout=5)
+
+            self.assertIn("正在持有锁", run(1).stderr)
+            self.assertIn("OWNER 无效", run(1, "1", "invalid").stderr)
+            self.assertIn("未检测到有效夜跑锁", run(0, "1", os.getpid()).stderr)
+            for result in (run(0), run(1, "1", os.getpid())):
+                self.assertIn("robots", result.stderr)
+                self.assertNotIn("拒绝运行", result.stderr)
+
+
+
+    def test_stress_wrapper_records_launch_child_exit_and_preserves_driver_rc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "install").mkdir()
+            (root / "bin").mkdir()
+            (root / "install" / "setup.bash").touch()
+            script = root / "scripts" / "run_fleet_traffic_stress.sh"
+            script.write_bytes((SCRIPTS_DIR / script.name).read_bytes())
+            for name, commands in {
+                "setsid": "exit 137",
+                "ros2": "/bin/sleep 0.1",
+                "timeout": 'shift\nexec "$@"',
+                "python3": 'exit "$FAKE_STRESS_RC"',
+                "sleep": "exit 0",
+            }.items():
+                executable = root / "bin" / name
+                executable.write_text(f"#!/bin/bash\n{commands}\n")
+                executable.chmod(0o755)
+            env = dict(os.environ, HOME=tmp, PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+            env.pop("ROBOT_NIGHTLY_LOCK_HELD", None)
+            env.pop("ROBOT_NIGHTLY_LOCK_OWNER", None)
+            for driver_rc, expected_rc in ((0, 1), (2, 2)):
+                output = root / f"out-{driver_rc}"
+                result = subprocess.run(
+                    ["bash", str(script), "2", "1", "rolling", str(output)],
+                    env=dict(env, FAKE_STRESS_RC=str(driver_rc)),
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr)
+                log = (output / "launch.log").read_text().splitlines()
+                self.assertEqual(log[0], "[stress] ros2 launch exited before shutdown rc=137")
+                self.assertEqual(log[1], stress_process_exits.STOP_MARKER)
+
+    def test_stress_cleanup_signals_and_reaps_launch_once(self):
+        script = (SCRIPTS_DIR / "run_fleet_traffic_stress.sh").read_text()
+        cleanup = script[script.index("launch_exited_early() {"):script.index("trap cleanup EXIT")]
+        stubs = r'''LAUNCH_PGID=7 LAUNCH_REAPED=0 interrupted=0
+stop_capture() { :; }
+sleep() { echo tick; }
+wait() { echo wait; return "$LAUNCH_RC"; }
+kill() {
+  case "$1" in
+    -0)
+      if [[ "$2" == "$LAUNCH_PGID" ]]; then
+        [[ "$MODE" != early* && "$interrupted" == 0 ]]
+      elif [[ "$2" == -- && "$3" == "-$LAUNCH_PGID" ]]; then
+        case "$MODE" in
+          early) return 1;;
+          forced|graceful-stubborn) return 0;;
+          *) [[ "$interrupted" == 0 ]];;
+        esac
+      else
+        return 2
+      fi
+      ;;
+    -INT|-KILL)
+      [[ "$2" == -- && "$3" == "-$LAUNCH_PGID" ]] || return 2
+      echo "$1"
+      interrupted=1
+      ;;
+  esac
+}
+'''
+        forced_signals = ["-INT", *["tick"] * 20, "-KILL"]
+        for mode, launch_rc, rc, calls in (
+            ("early", 137, 1, ["wait"]),
+            ("early-descendant", 137, 1, ["wait", "-INT"]),
+            ("graceful", 130, 0, ["-INT", "wait"]),
+            ("forced", 137, 1, [*forced_signals, "wait"]),
+            ("graceful-stubborn", 130, 1, [*forced_signals, "wait"]),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                run = subprocess.run(["bash", "-uc", stubs + cleanup + "\ncleanup"],
+                    env=dict(os.environ, MODE=mode, LAUNCH_RC=str(launch_rc), OUT_DIR=tmp,
+                             ROBOTS="1", MINUTES="1", NETWORK="workshop"),
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, rc, run.stderr)
+                self.assertEqual(run.stdout.splitlines()[:-1], calls)
+                lines = (Path(tmp) / "launch.log").read_text().splitlines()
+                self.assertIn(f"rc={launch_rc}", "\n".join(lines))
+                self.assertEqual(
+                    "[stress] ros2 launch group killed after SIGINT timeout" in lines,
+                    "-KILL" in calls,
+                )
+                if mode == "forced":
+                    self.assertIn("[stress] ros2 launch killed rc=137", stress_process_exits.exit_issues(lines))
+                if mode == "graceful-stubborn":
+                    self.assertNotIn("[stress] ros2 launch killed rc=137", lines)
 
 
 def sha256_bytes(data: bytes) -> str:

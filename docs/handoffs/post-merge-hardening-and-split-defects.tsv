@@ -1,0 +1,12 @@
+defect	round	outcome	evidence	introduced_defect
+P1-01	1	persists	neon-check REWORK: active cancel and direct dock checkpoint failure; see verification.md	
+P1-01	2	persists	Dagu 0355aGaGFDuf92WDV6c7io receipt=blocked: planner branches mutually exclusive; cancel-atomic probe missing; P1-01 delta 269>180 and production total 335>240; evidence tasks/P1-01-rework-01/rework-01/evidence	
+P1-02-test-cwd	1	pending	R5 independent review REWORK: parked_task_checkpoint_test.cpp:38-44 changes process CWD without RAII restore; fix exceeds one-file probe whitelist; evidence swarm/failure-mode-review-r5-secondary.md	
+P1-01-hold-generation	1	pending	R5 independent review REWORK P1: PersistRestartState failure sets dispatch_held_ without incrementing generation; old release token may pass; fix exceeds one-file probe whitelist; evidence swarm/code-review-r5-p1-01.md	
+P1-01-hold-generation	2	persists	R5A Dagu r5a20261128200446 receipt=blocked: PersistRestartState increment would be overwritten by RequestActiveMissionCancel rollback at mission_runner_restart.cpp:255 when new_hold=false; zero source changes; evidence tasks/P1-01-r5a-three-file/verification/r5a-terminal-summary.json	
+P1-02-test-cwd	2	pending	R5A Dagu r5a20261128200446 blocked before edits; parked_task_checkpoint_test.cpp CWD RAII fix not attempted; zero source changes; evidence tasks/P1-01-r5a-three-file/verification/r5a-terminal-summary.json	
+P1-01	3	regression	R5B cancel-atomic passed; later formal ops:legacy_usage trace proves R5B fixture introduced legacy submit usage; see verification.md	ops-legacy-usage-r5b-fixture
+P1-01-hold-generation	3	fixed	R5B rollback and Save fail transition; VM generation and stale token assertions passed; OpenSpec verification.md	
+P1-02-test-cwd	3	fixed	R5B RAII verified by VM unit suite and isolated no-fallback negative control; OpenSpec verification.md	
+stress-owned-group-cleanup	1	fixed	Prior orphan reproduced; independent review, offline test and actual Mac owned-process-group recheck pass; OpenSpec verification.md	
+ops-legacy-usage-r5b-fixture	1	fixed	Unified station_transport order fixture; isolated ops:legacy_usage with 24 nodes and four ROS probes pass; see verification.md	

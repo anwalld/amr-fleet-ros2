@@ -788,7 +788,7 @@ class FleetTaskAgent final : public rclcpp::Node {
 
   void ObserveTaskStopped(const double t) {
     if (!active_stop_revision_ || stop_confirmed_ ||
-        !stop_observation_.Observe(t, pose_.x, pose_.y)) {
+        !stop_observation_.Observe(t, pose_.x, pose_.y, pose_.yaw)) {
       return;
     }
     auto& receipt = control_receipts_.at({task_execution_id_, *active_stop_revision_});
@@ -1648,7 +1648,7 @@ class FleetTaskAgent final : public rclcpp::Node {
   }
 
   void FlushPendingWrites(const double now_s) {
-    if (fleet_state_dirty_ && !fleet_state_call_.pending() && fleet_state_client_->service_is_ready()) {
+    if (fleet_state_dirty_ && fleet_state_call_.ReadyToSend(now_s) && fleet_state_client_->service_is_ready()) {
       const std::uint64_t sent_seq = fleet_state_seq_;
       auto req = std::make_shared<robot_interfaces_fleet::srv::UpdateFleetRobotState::Request>();
       req->robot_id = robot_id_;
@@ -1663,7 +1663,9 @@ class FleetTaskAgent final : public rclcpp::Node {
       fleet_state_call_.Send(
           fleet_state_client_, req,
           [this, sent_seq](const auto& response) {
-            if (response->success && fleet_state_seq_ == sent_seq) {
+            if (!response->success) {
+              fleet_state_call_.DeferRejectedWrite(Now());
+            } else if (fleet_state_seq_ == sent_seq) {
               fleet_state_dirty_ = false;
             } else if (fleet_state_dirty_) {
               FlushPendingWrites(Now());
@@ -1671,7 +1673,7 @@ class FleetTaskAgent final : public rclcpp::Node {
           },
           now_s);
     }
-    if (!pending_task_updates_.empty() && !task_state_call_.pending() &&
+    if (!pending_task_updates_.empty() && task_state_call_.ReadyToSend(now_s) &&
         task_state_client_->service_is_ready()) {
       const auto head = pending_task_updates_.front();
       auto req = std::make_shared<robot_interfaces_fleet::srv::UpdateRemoteTaskState::Request>();
@@ -1681,7 +1683,9 @@ class FleetTaskAgent final : public rclcpp::Node {
       task_state_call_.Send(
           task_state_client_, req,
           [this](const auto& response) {
-            if (response->success && !pending_task_updates_.empty()) {
+            if (!response->success) {
+              task_state_call_.DeferRejectedWrite(Now());
+            } else if (!pending_task_updates_.empty()) {
               pending_task_updates_.pop_front();
               if (!pending_task_updates_.empty()) {
                 FlushPendingWrites(Now());

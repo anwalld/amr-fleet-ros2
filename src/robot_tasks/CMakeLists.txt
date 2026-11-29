@@ -91,6 +91,10 @@ ament_target_dependencies(navigate_sequence_server_node
 
 add_executable(mission_runner_node
   src/mission_runner_node.cpp
+  src/mission_runner_fleet.cpp
+  src/mission_runner_station_orders.cpp
+  src/mission_runner_facility_scenario.cpp
+  src/mission_runner_restart.cpp
   src/traffic_service.cpp)
 target_link_libraries(mission_runner_node robot_tasks_mission_profile robot_tasks_behavior_trees)
 ament_target_dependencies(mission_runner_node
@@ -182,7 +186,10 @@ if(BUILD_TESTING)
   ament_add_gtest(facility_reservation_test test/facility_reservation_test.cpp)
   target_link_libraries(facility_reservation_test robot_tasks_mission_profile)
   ament_add_gtest(mission_restart_store_test test/mission_restart_store_test.cpp)
-  target_include_directories(mission_restart_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(mission_restart_store_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  ament_target_dependencies(mission_restart_store_test
+    action_msgs ament_index_cpp rclcpp rclcpp_action geometry_msgs nav_msgs nav2_msgs std_srvs robot_interfaces robot_interfaces_business robot_interfaces_facility robot_interfaces_fleet robot_interfaces_mission robot_interfaces_navigation robot_navigation)
 
   ament_add_gtest(fleet_runtime_state_test test/fleet_runtime_state_test.cpp)
   target_link_libraries(fleet_runtime_state_test robot_tasks_mission_profile)

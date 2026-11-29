@@ -1,3 +1,4 @@
+#include "mission_runner_node.hpp"
 #include "robot_tasks/mission_restart_store.hpp"
 
 #include <cstdlib>
@@ -75,6 +76,38 @@ TEST_F(MissionRestartStoreTest, DoesNotReadCorruptOrPartialSnapshot) {
   EXPECT_FALSE(owner.Read());
   std::ofstream(path / "mission-v1") << "mission-v1\ndispatcher mission 012345";
   EXPECT_FALSE(owner.Read());
+}
+
+TEST(MissionRestartSequenceTest, UsesOnlyStrictFleetIdsAndQueueSequenceFromSnapshot) {
+  MissionRestartSnapshot snapshot;
+  const auto empty = mission_runner_detail::RecoveredSequences(snapshot);
+  EXPECT_EQ(empty.fleet, 0U);
+  EXPECT_EQ(empty.queue, 0U);
+  for (const auto* id : {"custom_999", "fleet_task_", "fleet_task_-91", "fleet_task_+98",
+                        "fleet_task_90x", "fleet_task_99 ", "fleet_task_18446744073709551616",
+                        "fleet_task_14"}) {
+    snapshot.remote_tasks[id] = {};
+  }
+  snapshot.queue.push_back({{"historic_custom_mission"}, "", 0, 91});
+  auto next = mission_runner_detail::RecoveredSequences(snapshot);
+  EXPECT_EQ(next.fleet, 15U);
+  EXPECT_EQ(next.queue, 92U);
+  snapshot.queue.push_back({{"station_order_fleet_fleet_task_17"}, "", 0, 32});
+  next = mission_runner_detail::RecoveredSequences(snapshot);
+  EXPECT_EQ(next.fleet, 18U);
+  EXPECT_EQ(next.queue, 92U);
+}
+
+TEST(MissionRestartSequenceTest, SaturatesRatherThanWrappingAtIntegerBoundary) {
+  MissionRestartSnapshot snapshot;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  snapshot.remote_tasks["fleet_task_" + std::to_string(max)] = {};
+  snapshot.queue.push_back({{"custom"}, "", 0, max - 1});
+  auto next = mission_runner_detail::RecoveredSequences(snapshot);
+  EXPECT_EQ(next.fleet, max);
+  EXPECT_EQ(next.queue, max);
+  snapshot.queue.back().sequence = max;
+  EXPECT_EQ(mission_runner_detail::RecoveredSequences(snapshot).queue, max);
 }
 
 }  // namespace

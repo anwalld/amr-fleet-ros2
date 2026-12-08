@@ -216,4 +216,51 @@ TEST(EdgeTelemetryMonitorTest, MonitorGenerationPersistsMonotonicallyAcrossResta
   EXPECT_EQ(*unique_gens.rbegin(), results.size());
 }
 
+TEST(EdgeTelemetryMonitorTest, MonitorIcmpOnlyBitmaskAndTimeoutDegradation) {
+  TempDir dir;
+  const auto shm_file = dir.path() / "monitor_icmp.shm";
+  constexpr std::int64_t kSec = 1000000000LL;
+
+  robot_utils::EdgeTelemetryReader reader(shm_file.string());
+  robot_utils::EdgeHealthConfig cfg;
+  cfg.active_nic_name = "ens160";
+  cfg.evict_windows = 1U;
+  robot_utils::EdgeTelemetryHealthEvaluator eval(cfg);
+
+  // Monitor production mask: RTT + TIMEOUT valid, RETRANS intentionally unset.
+  auto healthy_page = MakeValidPage(2U, static_cast<std::uint64_t>(10 * kSec), 300U, 500U, 0U, "ens160");
+  healthy_page.nics[0].valid_mask = LM_TELEMETRY_NIC_VALID_RTT | LM_TELEMETRY_NIC_VALID_TIMEOUT;
+  healthy_page.nics[0].timeout_ppm = 0U;
+  WritePageToFile(shm_file, healthy_page);
+  auto r = reader.Read();
+  ASSERT_EQ(r.status, robot_utils::EdgeTelemetryReadStatus::kOk);
+  auto d = eval.Evaluate(r, 10 * kSec + 100000000LL);
+  EXPECT_TRUE(d.healthy);
+  EXPECT_FALSE(d.stop_new_dispatch);
+  EXPECT_EQ(d.reason, "edge_telemetry_nominal");
+
+  // Full ICMP timeout: Monitor sets only TIMEOUT valid (1000000 ppm) and leaves RTT unset (0).
+  auto timeout_page = MakeValidPage(4U, static_cast<std::uint64_t>(11 * kSec), 300U, 0U, 0U, "ens160");
+  timeout_page.nics[0].valid_mask = LM_TELEMETRY_NIC_VALID_TIMEOUT;
+  timeout_page.nics[0].timeout_ppm = 1000000U;
+  WritePageToFile(shm_file, timeout_page);
+  r = reader.Read();
+  ASSERT_EQ(r.status, robot_utils::EdgeTelemetryReadStatus::kOk);
+  d = eval.Evaluate(r, 11 * kSec + 100000000LL);
+  EXPECT_FALSE(d.healthy);
+  EXPECT_TRUE(d.stop_new_dispatch);
+  EXPECT_EQ(d.reason, "edge_telemetry_threshold_exceeded");
+
+  // Empty NIC valid_mask must still fail-closed.
+  auto missing_page = MakeValidPage(6U, static_cast<std::uint64_t>(12 * kSec), 300U, 0U, 0U, "ens160");
+  missing_page.nics[0].valid_mask = 0U;
+  WritePageToFile(shm_file, missing_page);
+  r = reader.Read();
+  ASSERT_EQ(r.status, robot_utils::EdgeTelemetryReadStatus::kOk);
+  d = eval.Evaluate(r, 12 * kSec + 100000000LL);
+  EXPECT_FALSE(d.healthy);
+  EXPECT_TRUE(d.stop_new_dispatch);
+  EXPECT_EQ(d.reason, "active_nic_metric_missing");
+}
+
 }  // namespace

@@ -233,9 +233,13 @@ class EdgeTelemetryHealthEvaluator {
       return MakeStaleOrError(out, "runqlat_metric_missing");
     }
     const auto nic_opt = FindActiveNicMetrics(snap, config_.active_nic_name);
-    if (!nic_opt.has_value() ||
-        (nic_opt->valid_mask & LM_TELEMETRY_NIC_VALID_RTT) == 0U ||
-        (nic_opt->valid_mask & LM_TELEMETRY_NIC_VALID_RETRANS) == 0U) {
+    const bool has_nic_rtt =
+        nic_opt.has_value() && ((nic_opt->valid_mask & LM_TELEMETRY_NIC_VALID_RTT) != 0U);
+    const bool has_nic_retrans =
+        nic_opt.has_value() && ((nic_opt->valid_mask & LM_TELEMETRY_NIC_VALID_RETRANS) != 0U);
+    const bool has_nic_timeout =
+        nic_opt.has_value() && ((nic_opt->valid_mask & LM_TELEMETRY_NIC_VALID_TIMEOUT) != 0U);
+    if (!nic_opt.has_value() || (!has_nic_rtt && !has_nic_timeout && !has_nic_retrans)) {
       return MakeStaleOrError(out, "active_nic_metric_missing");
     }
 
@@ -256,8 +260,9 @@ class EdgeTelemetryHealthEvaluator {
         (runq_ts > last_evaluated_runq_ts_) && (net_ts > last_evaluated_net_ts_);
     const bool violated =
         (snap.runq_p99_us > config_.runqlat_p99_warn_us) ||
-        (nic_opt->rtt_us > config_.net_rtt_warn_us) ||
-        (nic_opt->retrans_ppm > config_.net_retrans_warn_ppm);
+        (has_nic_rtt && nic_opt->rtt_us > config_.net_rtt_warn_us) ||
+        (has_nic_retrans && nic_opt->retrans_ppm > config_.net_retrans_warn_ppm) ||
+        (has_nic_timeout && nic_opt->timeout_ppm > config_.net_retrans_warn_ppm);
 
     if (new_window) {
       last_evaluated_runq_ts_ = runq_ts;

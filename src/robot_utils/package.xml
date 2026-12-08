@@ -16,10 +16,12 @@
   <depend>diagnostic_updater</depend>
   <depend>nav_msgs</depend>
   <depend>robot_interfaces</depend>
+  <depend>robot_interfaces_navigation</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
 
+  <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
   <test_depend>ament_cmake_ros</test_depend>

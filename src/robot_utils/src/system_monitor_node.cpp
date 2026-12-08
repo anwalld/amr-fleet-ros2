@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
@@ -11,6 +15,8 @@
 #include "rclcpp/rclcpp.hpp"
 #include "robot_interfaces/msg/chassis_state.hpp"
 #include "robot_interfaces/msg/robot_state.hpp"
+#include "robot_interfaces_navigation/msg/health_speed_cap.hpp"
+#include "robot_utils/edge_telemetry_reader.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -37,6 +43,54 @@ class SystemMonitorNode final : public rclcpp::Node {
     low_battery_voltage_ = declare_parameter<double>("low_battery_voltage", 22.0);
     critical_battery_voltage_ = declare_parameter<double>("critical_battery_voltage", 20.0);
     publish_period_ms_ = declare_parameter<int>("publish_period_ms", 200);
+    edge_telemetry_shm_path_ = declare_parameter<std::string>("edge_telemetry_shm_path", "");
+    monitor_generation_state_path_ =
+        declare_parameter<std::string>("monitor_generation_state_path", "");
+    robot_utils::EdgeHealthConfig edge_cfg;
+    edge_cfg.telemetry_max_age_ms = declare_parameter<int>("telemetry_max_age_ms", 2500);
+    edge_cfg.active_nic_name = declare_parameter<std::string>("active_nic_name", "");
+    edge_cfg.runqlat_p99_warn_us = static_cast<std::uint32_t>(
+        std::max<int>(1, declare_parameter<int>("runqlat_p99_warn_us", 5000)));
+    edge_cfg.net_rtt_warn_us = static_cast<std::uint32_t>(
+        std::max<int>(1, declare_parameter<int>("net_rtt_warn_us", 20000)));
+    edge_cfg.net_retrans_warn_ppm = static_cast<std::uint32_t>(
+        std::max<int>(1, declare_parameter<int>("net_retrans_warn_ppm", 10000)));
+    edge_cfg.evict_windows = static_cast<std::uint32_t>(
+        std::max<int>(1, declare_parameter<int>("evict_windows", 3)));
+    edge_cfg.recover_windows = static_cast<std::uint32_t>(
+        std::max<int>(1, declare_parameter<int>("recover_windows", 5)));
+    edge_cfg.degraded_max_linear_mps =
+        declare_parameter<double>("degraded_max_linear_mps", 0.15);
+    edge_cfg.degraded_max_angular_radps =
+        declare_parameter<double>("degraded_max_angular_radps", 0.30);
+    edge_cfg.cap_ttl_ms = declare_parameter<int>("health_cap_ttl_ms", 1500);
+    health_cap_ttl_ms_ = edge_cfg.cap_ttl_ms;
+
+    if (!edge_telemetry_shm_path_.empty()) {
+      edge_reader_ = std::make_unique<robot_utils::EdgeTelemetryReader>(edge_telemetry_shm_path_);
+      edge_evaluator_ = std::make_unique<robot_utils::EdgeTelemetryHealthEvaluator>(edge_cfg);
+      if (monitor_generation_state_path_.empty()) {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && home[0] != '\0') {
+          monitor_generation_state_path_ =
+              std::string(home) + "/.robot_system_monitor_generation";
+        }
+      }
+      const auto gen_res =
+          robot_utils::LoadAndIncrementMonitorGenerationStrict(monitor_generation_state_path_);
+      if (!gen_res.ok) {
+        monitor_generation_ = 0U;
+        monitor_generation_error_ = gen_res.error;
+        RCLCPP_ERROR(get_logger(),
+                     "failed to persist monitor_generation at '%s': %s; suppressing "
+                     "/system_health/speed_cap publication (fail-closed)",
+                     monitor_generation_state_path_.c_str(), gen_res.error.c_str());
+      } else {
+        monitor_generation_ = gen_res.generation;
+        monitor_instance_id_ =
+            "sysmon-" + std::to_string(::getpid()) + "-g" + std::to_string(monitor_generation_);
+      }
+    }
 
     diagnostics_.setHardwareID("robot");
     diagnostics_.setPeriod(static_cast<double>(std::max(50, publish_period_ms_)) / 1000.0);
@@ -60,6 +114,9 @@ class SystemMonitorNode final : public rclcpp::Node {
       FillDiagnosticStatus(CheckTopicFreshness("system/odom", odom_seen_, odom_stamp_), stat);
     });
     health_pub_ = create_publisher<robot_interfaces::msg::RobotState>("/system_health", 10);
+    health_speed_cap_pub_ =
+        create_publisher<robot_interfaces_navigation::msg::HealthSpeedCap>(
+            "/system_health/speed_cap", rclcpp::QoS(10).reliable().transient_local());
 
     chassis_sub_ = create_subscription<robot_interfaces::msg::ChassisState>(
         "/chassis/state", 10, [this](robot_interfaces::msg::ChassisState::SharedPtr msg) {
@@ -222,7 +279,34 @@ class SystemMonitorNode final : public rclcpp::Node {
     previous_state_ = health.state;
 
     health_pub_->publish(health);
+    PublishEdgeHealthSpeedCap();
     diagnostics_.force_update();
+  }
+
+  void PublishEdgeHealthSpeedCap() {
+    if (!edge_reader_ || !edge_evaluator_ || monitor_generation_ == 0U) {
+      return;
+    }
+    const std::int64_t now_mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count();
+    const auto read_res = edge_reader_->Read();
+    const auto eval = edge_evaluator_->Evaluate(read_res, now_mono_ns);
+
+    robot_interfaces_navigation::msg::HealthSpeedCap cap;
+    cap.monitor_generation = monitor_generation_;
+    cap.monitor_instance_id = monitor_instance_id_;
+    cap.msg_seq = ++health_cap_msg_seq_;
+    cap.valid_until_mono_ns = now_mono_ns + health_cap_ttl_ms_ * 1000000LL;
+    cap.max_linear_mps = eval.max_linear_mps;
+    cap.max_angular_radps = eval.max_angular_radps;
+    cap.stop_new_dispatch = eval.stop_new_dispatch;
+    cap.telemetry_stale = eval.telemetry_stale;
+    cap.healthy = eval.healthy;
+    cap.runq_sample_mono_ns = eval.runq_sample_mono_ns;
+    cap.net_sample_mono_ns = eval.net_sample_mono_ns;
+    cap.reason = eval.reason;
+    health_speed_cap_pub_->publish(cap);
   }
 
   std::string JoinIssues(const std::vector<std::string>& issues) const {
@@ -240,6 +324,15 @@ class SystemMonitorNode final : public rclcpp::Node {
   double low_battery_voltage_ = 22.0;
   double critical_battery_voltage_ = 20.0;
   int publish_period_ms_ = 200;
+  std::string edge_telemetry_shm_path_;
+  std::string monitor_generation_state_path_;
+  std::int64_t health_cap_ttl_ms_ = 1500;
+  std::uint64_t monitor_generation_ = 0U;
+  std::uint64_t health_cap_msg_seq_ = 0U;
+  std::string monitor_instance_id_;
+  std::string monitor_generation_error_;
+  std::unique_ptr<robot_utils::EdgeTelemetryReader> edge_reader_;
+  std::unique_ptr<robot_utils::EdgeTelemetryHealthEvaluator> edge_evaluator_;
   bool chassis_seen_ = false;
   bool emergency_seen_ = false;
   bool scan_seen_ = false;
@@ -255,6 +348,8 @@ class SystemMonitorNode final : public rclcpp::Node {
   rclcpp::Time odom_stamp_{0, 0, RCL_ROS_TIME};
   diagnostic_updater::Updater diagnostics_;
   rclcpp::Publisher<robot_interfaces::msg::RobotState>::SharedPtr health_pub_;
+  rclcpp::Publisher<robot_interfaces_navigation::msg::HealthSpeedCap>::SharedPtr
+      health_speed_cap_pub_;
   rclcpp::Subscription<robot_interfaces::msg::ChassisState>::SharedPtr chassis_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;

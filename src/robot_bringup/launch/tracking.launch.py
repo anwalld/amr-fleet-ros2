@@ -4,6 +4,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -15,6 +16,11 @@ def generate_launch_description():
     output_json = LaunchConfiguration("output_json")
     scenario_name = LaunchConfiguration("scenario_name")
     calibration_file = LaunchConfiguration("calibration_file")
+    publish_stamped_cmd = LaunchConfiguration("publish_stamped_cmd")
+    motion_epoch = LaunchConfiguration("motion_epoch")
+    stamped_input_topic = LaunchConfiguration("stamped_input_topic")
+    allow_untagged_twist = LaunchConfiguration("allow_untagged_twist")
+    active_motion_epoch = LaunchConfiguration("active_motion_epoch")
     default_path = PathJoinSubstitution(
         [FindPackageShare("robot_experiments"), "paths", "demo_path.txt"]
     )
@@ -36,6 +42,11 @@ def generate_launch_description():
             DeclareLaunchArgument("output_json", default_value="experiment_results.json"),
             DeclareLaunchArgument("use_twist_mux", default_value="true"),
             DeclareLaunchArgument("calibration_file", default_value=default_calibration_file),
+            DeclareLaunchArgument("publish_stamped_cmd", default_value="true"),
+            DeclareLaunchArgument("motion_epoch", default_value="0"),
+            DeclareLaunchArgument("stamped_input_topic", default_value="/cmd_vel_stamped"),
+            DeclareLaunchArgument("allow_untagged_twist", default_value="true"),
+            DeclareLaunchArgument("active_motion_epoch", default_value="0"),
             Node(
                 package="robot_path_tracking",
                 executable="path_publisher_node",
@@ -46,6 +57,14 @@ def generate_launch_description():
                 package="robot_path_tracking",
                 executable="pure_pursuit_controller_node",
                 condition=IfCondition(pure_pursuit_selected),
+                parameters=[
+                    {
+                        "publish_stamped_cmd": ParameterValue(
+                            publish_stamped_cmd, value_type=bool
+                        ),
+                        "motion_epoch": ParameterValue(motion_epoch, value_type=int),
+                    }
+                ],
                 output="screen",
             ),
             Node(
@@ -60,6 +79,9 @@ def generate_launch_description():
                     "use_twist_mux": LaunchConfiguration("use_twist_mux"),
                     "default_source": "tracking",
                     "watchdog_timeout_ms": "500",
+                    "stamped_input_topic": stamped_input_topic,
+                    "allow_untagged_twist": allow_untagged_twist,
+                    "active_motion_epoch": active_motion_epoch,
                 }.items(),
             ),
             Node(

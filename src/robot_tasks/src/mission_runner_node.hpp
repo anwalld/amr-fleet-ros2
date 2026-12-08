@@ -104,6 +104,7 @@
 #include "robot_interfaces_mission/srv/submit_station_order_batch.hpp"
 #include "robot_interfaces_mission/srv/submit_station_sequence_task.hpp"
 #include "robot_interfaces_mission/srv/submit_station_transport_order.hpp"
+#include "robot_interfaces_navigation/msg/health_speed_cap.hpp"
 #include "robot_interfaces_navigation/srv/clear_obstacle_blockage.hpp"
 #include "robot_interfaces_navigation/srv/report_obstacle_blockage.hpp"
 #include "robot_interfaces_navigation/srv/request_relocalization.hpp"
@@ -111,6 +112,9 @@
 #include "robot_interfaces_navigation/srv/set_initial_pose_from_station.hpp"
 #include "robot_navigation/zone_catalog.hpp"
 #include "action_msgs/msg/goal_status_array.hpp"
+#include "action_msgs/srv/cancel_goal.hpp"
+#include "robot_tasks/action_lifecycle_manager.hpp"
+#include "robot_tasks/motion_epoch_sync.hpp"
 #include "robot_tasks/mission_restart_store.hpp"
 #include "robot_tasks/business_order_catalog.hpp"
 #include "robot_tasks/dock_catalog.hpp"
@@ -517,6 +521,8 @@ class MissionRunnerNode final : public rclcpp::Node {
       const robot_tasks::MissionLocalizationDecision& decision);
 
   void HandleLocalizationPose(const geometry_msgs::msg::PoseWithCovarianceStamped& pose);
+
+  void UpdateTrafficEnvelopeFromPose(const geometry_msgs::msg::PoseWithCovarianceStamped& pose);
 
   void RequestRelocalization(
       const std::shared_ptr<robot_interfaces_navigation::srv::RequestRelocalization::Request>& request, const std::shared_ptr<robot_interfaces_navigation::srv::RequestRelocalization::Response>& response);
@@ -1276,6 +1282,112 @@ class MissionRunnerNode final : public rclcpp::Node {
       v2_estimate_station_transport_srv_;
   rclcpp::Service<robot_interfaces_mission::srv::EstimateStationSequence>::SharedPtr
       v2_estimate_station_sequence_srv_;
+  struct HealthDispatchLatchState {
+    bool has_received = false;
+    bool latched = false;
+    bool expired = false;
+    std::uint64_t active_generation = 0;
+    std::uint64_t last_msg_seq = 0;
+    std::int64_t valid_until_mono_ns = 0;
+    bool stop_new_dispatch = false;
+    std::uint32_t consecutive_recover_windows = 0;
+    std::int64_t last_recover_runq_sample_ns = 0;
+    std::int64_t last_recover_net_sample_ns = 0;
+
+    void CheckExpiry(const std::int64_t now_mono_ns) {
+      if (has_received && now_mono_ns > valid_until_mono_ns) {
+        expired = true;
+        latched = true;
+        stop_new_dispatch = true;
+        consecutive_recover_windows = 0;
+        last_recover_runq_sample_ns = 0;
+        last_recover_net_sample_ns = 0;
+      }
+    }
+
+    void OnMessage(const robot_interfaces_navigation::msg::HealthSpeedCap& msg,
+                   const std::int64_t now_mono_ns, const std::uint32_t recover_windows_required) {
+      if (msg.monitor_generation == 0U) {
+        return;
+      }
+      if (has_received) {
+        if (msg.monitor_generation < active_generation) {
+          return;
+        }
+        if (msg.monitor_generation == active_generation && msg.msg_seq <= last_msg_seq) {
+          return;
+        }
+      }
+      CheckExpiry(now_mono_ns);
+      const bool gen_changed = !has_received || msg.monitor_generation > active_generation;
+      has_received = true;
+      active_generation = msg.monitor_generation;
+      last_msg_seq = msg.msg_seq;
+      valid_until_mono_ns = msg.valid_until_mono_ns;
+      if (gen_changed) {
+        consecutive_recover_windows = 0;
+        last_recover_runq_sample_ns = 0;
+        last_recover_net_sample_ns = 0;
+      }
+      const bool degraded = !msg.healthy || msg.telemetry_stale || msg.stop_new_dispatch;
+      if (degraded) {
+        latched = true;
+        stop_new_dispatch = stop_new_dispatch || msg.stop_new_dispatch;
+        consecutive_recover_windows = 0;
+        last_recover_runq_sample_ns = 0;
+        last_recover_net_sample_ns = 0;
+      }
+      if (now_mono_ns > msg.valid_until_mono_ns) {
+        expired = true;
+        latched = true;
+        stop_new_dispatch = true;
+        consecutive_recover_windows = 0;
+        last_recover_runq_sample_ns = 0;
+        last_recover_net_sample_ns = 0;
+        return;
+      }
+      expired = false;
+      if (!degraded && latched) {
+        const bool all_advanced =
+            msg.runq_sample_mono_ns > 0 && msg.net_sample_mono_ns > 0 &&
+            msg.runq_sample_mono_ns > last_recover_runq_sample_ns &&
+            msg.net_sample_mono_ns > last_recover_net_sample_ns;
+        if (all_advanced) {
+          last_recover_runq_sample_ns = msg.runq_sample_mono_ns;
+          last_recover_net_sample_ns = msg.net_sample_mono_ns;
+          ++consecutive_recover_windows;
+          if (consecutive_recover_windows >= std::max<std::uint32_t>(1U, recover_windows_required)) {
+            latched = false;
+            stop_new_dispatch = false;
+            consecutive_recover_windows = 0;
+          }
+        }
+      }
+    }
+  };
+
+  static std::int64_t SteadyMonoNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  bool HealthDispatchBlocked() {
+    health_dispatch_latch_.CheckExpiry(SteadyMonoNs());
+    return health_dispatch_latch_.stop_new_dispatch;
+  }
+
+  std::unique_ptr<robot_tasks::ActionLifecycleManager> action_lifecycle_;
+  std::unique_ptr<robot_tasks::MotionEpochSyncClient> motion_epoch_sync_;
+  std::uint64_t motion_epoch_ = 0U;
+  double traffic_footprint_half_length_m_ = 0.30;
+  double traffic_footprint_half_width_m_ = 0.25;
+  double traffic_footprint_rear_overhang_m_ = 0.10;
+  double traffic_footprint_inflation_m_ = 0.05;
+  std::uint32_t health_recover_windows_ = 5U;
+  HealthDispatchLatchState health_dispatch_latch_;
+  rclcpp::Subscription<robot_interfaces_navigation::msg::HealthSpeedCap>::SharedPtr
+      health_speed_cap_sub_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr return_to_dock_srv_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

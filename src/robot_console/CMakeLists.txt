@@ -53,6 +53,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_ros_operations robot_console_bridge Qt6::Test)
   ament_add_gtest(test_ros_conversions test/test_ros_conversions.cpp)
   target_link_libraries(test_ros_conversions robot_console_bridge)
+  ament_add_gtest(pose_snapshot_exchange_test test/pose_snapshot_exchange_test.cpp
+    APPEND_ENV QT_QPA_PLATFORM=offscreen ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+    TIMEOUT 60)
+  target_link_libraries(pose_snapshot_exchange_test robot_console_bridge Qt6::Test)
   ament_add_gtest(test_request_tracker test/test_request_tracker.cpp)
   target_link_libraries(test_request_tracker robot_console_bridge)
 endif()

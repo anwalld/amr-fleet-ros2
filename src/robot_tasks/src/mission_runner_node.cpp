@@ -175,8 +175,61 @@ MissionRunnerNode::MissionRunnerNode() : Node("mission_runner_node") {
       declare_parameter<double>("safety_zone_speed_limit_mps", preflight_default_speed_limit_mps_);
   safety_obstacle_pause_on_blockage_ =
       declare_parameter<bool>("safety_obstacle_pause_on_blockage", true);
+  traffic_footprint_half_length_m_ =
+      declare_parameter<double>("traffic_footprint_half_length_m", 0.30);
+  traffic_footprint_half_width_m_ =
+      declare_parameter<double>("traffic_footprint_half_width_m", 0.25);
+  traffic_footprint_rear_overhang_m_ =
+      declare_parameter<double>("traffic_footprint_rear_overhang_m", 0.10);
+  traffic_footprint_inflation_m_ =
+      declare_parameter<double>("traffic_footprint_inflation_m", 0.05);
 
   action_client_ = rclcpp_action::create_client<NavigateSequence>(this, action_name_);
+  motion_epoch_sync_ = std::make_unique<robot_tasks::MotionEpochSyncClient>(this);
+  action_lifecycle_ = std::make_unique<robot_tasks::ActionLifecycleManager>(
+      [this](const std::string& slot, const std::uint64_t token,
+             const std::shared_ptr<void>& handle) {
+        auto typed = std::static_pointer_cast<GoalHandleNavigateSequence>(handle);
+        if (typed && action_client_) {
+          action_client_->async_cancel_goal(
+              typed,
+              [this, slot, token](
+                  const rclcpp_action::Client<NavigateSequence>::CancelResponse::SharedPtr resp) {
+                using CancelGoalResp = action_msgs::srv::CancelGoal::Response;
+                robot_tasks::ActionLifecycleManager::CancelReply reply =
+                    robot_tasks::ActionLifecycleManager::CancelReply::kUnresolved;
+                if (resp) {
+                  if (resp->return_code == CancelGoalResp::ERROR_NONE ||
+                      resp->return_code == CancelGoalResp::ERROR_GOAL_TERMINATED) {
+                    reply = robot_tasks::ActionLifecycleManager::CancelReply::kAccepted;
+                  } else {
+                    reply = robot_tasks::ActionLifecycleManager::CancelReply::kRejected;
+                  }
+                }
+                const bool applied =
+                    action_lifecycle_ && action_lifecycle_->OnCancelReply(slot, token, reply);
+                if (applied &&
+                    reply != robot_tasks::ActionLifecycleManager::CancelReply::kAccepted &&
+                    motion_epoch_sync_) {
+                  motion_epoch_sync_->Seal(true);
+                }
+              });
+        }
+      },
+      [this](const std::string&, const std::uint64_t) {
+        ++motion_epoch_;
+        if (motion_epoch_sync_) {
+          motion_epoch_sync_->Seal(true);
+        }
+      });
+  health_recover_windows_ = static_cast<std::uint32_t>(
+      std::max<int>(1, declare_parameter<int>("health_recover_windows", 5)));
+  health_speed_cap_sub_ =
+      create_subscription<robot_interfaces_navigation::msg::HealthSpeedCap>(
+          "/system_health/speed_cap", rclcpp::QoS(10).reliable().transient_local(),
+          [this](robot_interfaces_navigation::msg::HealthSpeedCap::SharedPtr msg) {
+            health_dispatch_latch_.OnMessage(*msg, SteadyMonoNs(), health_recover_windows_);
+          });
   nav2_path_node_ = std::make_shared<rclcpp::Node>(
       "mission_runner_nav2_path_estimator",
       rclcpp::NodeOptions().use_global_arguments(false));
@@ -206,6 +259,7 @@ MissionRunnerNode::MissionRunnerNode() : Node("mission_runner_node") {
       "/amcl_pose", 10,
       [this](geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
         HandleLocalizationPose(*msg);
+        UpdateTrafficEnvelopeFromPose(*msg);
       });
   if (restart_checkpoint_enabled_) {
     restart_state_srv_ = create_service<std_srvs::srv::Trigger>(
@@ -1424,18 +1478,28 @@ NavigateSequence::Goal MissionRunnerNode::BuildMissionGoal(const robot_tasks::Mi
 void MissionRunnerNode::SendMissionGoal(const NavigateSequence::Goal& goal,
                      const std::shared_ptr<std_srvs::srv::Trigger::Response>& response,
                      const std::string& accepted_message) {
+  if (action_lifecycle_ && action_lifecycle_->HasControlledWait("navigate_sequence")) {
+    if (motion_epoch_sync_) {
+      motion_epoch_sync_->Seal(true);
+    }
+    if (response) {
+      response->success = false;
+      response->message = "previous navigation goal cancellation still pending";
+    }
+    return;
+  }
   const auto navigation_generation = ++navigation_generation_;
+  ++motion_epoch_;
+  const auto lifecycle_token = action_lifecycle_->StartRequest("navigate_sequence");
   auto options = rclcpp_action::Client<NavigateSequence>::SendGoalOptions();
   // 发出、受理、拒绝各一行（连同导航序列服务收到时那一行）：目标卡住时才分得清丢在哪一段
   // （acceptance-suite-rework design D20）。
   const std::string mission_id = profile_.has_value() ? profile_->mission_id : "";
   options.goal_response_callback =
-      [this, mission_id, navigation_generation](
+      [this, mission_id, navigation_generation, lifecycle_token](
           GoalHandleNavigateSequence::SharedPtr goal_handle) {
+    action_lifecycle_->OnGoalResponse("navigate_sequence", lifecycle_token, goal_handle);
     if (navigation_generation != navigation_generation_) {
-      if (goal_handle) {
-        action_client_->async_cancel_goal(goal_handle);
-      }
       return;
     }
     RCLCPP_INFO(get_logger(), "mission goal %s: id=%s", goal_handle ? "accepted" : "rejected",
@@ -1449,7 +1513,7 @@ void MissionRunnerNode::SendMissionGoal(const NavigateSequence::Goal& goal,
     current_goal_handle_ = goal_handle;
     PersistRestartState();
     if (cancellation_requested_) {
-      action_client_->async_cancel_goal(goal_handle);
+      action_lifecycle_->HaltSlot("navigate_sequence");
       return;
     }
     if (paused_.RunnerPaused()) {
@@ -1459,8 +1523,9 @@ void MissionRunnerNode::SendMissionGoal(const NavigateSequence::Goal& goal,
       SetState("RUNNING", "mission accepted by navigate sequence", true);
     }
   };
-  options.result_callback = [this, mission_id, navigation_generation](
+  options.result_callback = [this, mission_id, navigation_generation, lifecycle_token](
                                 const GoalHandleNavigateSequence::WrappedResult& result) {
+    action_lifecycle_->OnTerminal("navigate_sequence", lifecycle_token);
     if (navigation_generation != navigation_generation_) {
       return;
     }
@@ -1493,10 +1558,11 @@ void MissionRunnerNode::SendMissionGoal(const NavigateSequence::Goal& goal,
     ApplyMissionResultPostActions(result_decision, completed_dock, dock_profile);
   };
   options.feedback_callback =
-      [this, navigation_generation](
+      [this, navigation_generation, lifecycle_token](
           GoalHandleNavigateSequence::SharedPtr,
           const std::shared_ptr<const NavigateSequence::Feedback> feedback) {
-        if (navigation_generation != navigation_generation_ || cancellation_requested_) {
+        if (!action_lifecycle_->IsCurrentFeedback("navigate_sequence", lifecycle_token) ||
+            navigation_generation != navigation_generation_ || cancellation_requested_) {
           return;
         }
         current_goal_index_ = feedback->current_goal_index;
@@ -1663,6 +1729,32 @@ void MissionRunnerNode::PublishState() {
   state.message = last_message_;
   state.recoverable = recoverable_;
   state_pub_->publish(state);
+}
+
+void MissionRunnerNode::UpdateTrafficEnvelopeFromPose(
+    const geometry_msgs::msg::PoseWithCovarianceStamped& pose) {
+  if (!traffic_service_) {
+    return;
+  }
+  const auto& p = pose.pose.pose.position;
+  const auto& q = pose.pose.pose.orientation;
+  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(q.x) ||
+      !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) {
+    return;
+  }
+  const double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
+  const double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+  const double yaw = std::atan2(siny_cosp, cosy_cosp);
+  if (!std::isfinite(yaw)) {
+    return;
+  }
+  robot_tasks::RobotEnvelopeSample sample;
+  sample.footprint = robot_tasks::TrafficService::BuildInflatedFootprint(
+      p.x, p.y, yaw, traffic_footprint_half_length_m_, traffic_footprint_half_width_m_,
+      traffic_footprint_rear_overhang_m_, traffic_footprint_inflation_m_);
+  sample.stamp_s = traffic_service_->NowSeconds();
+  sample.clock_valid = true;
+  traffic_service_->UpdateRobotEnvelopeSample(robot_id_, sample);
 }
 
 int main(int argc, char** argv) {

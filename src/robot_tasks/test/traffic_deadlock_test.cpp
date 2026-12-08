@@ -878,4 +878,83 @@ TEST(YieldUpstreamTest, Peeling_Workshop2WayAll8008SixRobotLayouts_ZeroPause) {
   RecordProperty("pauses", static_cast<int>(pauses));
 }
 
+TEST(RollingBackoffPreallocationTest, ReservesFullPathAtomicallyAndBlocksThirdRobot) {
+  DeadlockYieldPlan plan;
+  plan.robot_id = "robot_1";
+  plan.action = "backoff";
+  plan.station_path = {"b", "c", "d"};
+
+  RouteLockMap locks{{"route_node:b", "robot_1"}, {"route_node:a", "robot_2"}};
+  RouteLockRevisionMap revs{{"route_node:b", 1U}, {"route_node:a", 2U}};
+  std::uint64_t next_rev = 2U;
+  std::unordered_set<std::string> blocks;
+  RouteHoldMap holds;
+  RouteWaitQueueMap queues;
+  std::uint64_t seq = 1U;
+
+  const BackoffReservationSnapshot snap{locks, revs, blocks, holds, queues};
+  const auto res = PrepareRollingBackoffReservation(
+      plan, snap, true, locks, revs, next_rev, blocks, holds, queues);
+  ASSERT_TRUE(res.reserved) << res.message;
+  EXPECT_EQ(locks.at("route_edge:b__c"), "robot_1");
+  EXPECT_EQ(locks.at("route_node:c"), "robot_1");
+  EXPECT_EQ(locks.at("route_edge:c__d"), "robot_1");
+  EXPECT_EQ(locks.at("route_node:d"), "robot_1");
+
+  // 环外第三车申请退避中间路段 b__c -> 进入排队等待。
+  RouteSegmentRequest r3_req;
+  r3_req.robot_id = "robot_3";
+  r3_req.from_station = "b";
+  r3_req.to_station = "c";
+  r3_req.resource_ids = {"route_edge:b__c", "route_node:c"};
+  r3_req.allow_queue = true;
+  const auto r3 = PlanRouteSegmentRequest(r3_req, locks, queues, &seq, &holds, &revs, &next_rev);
+  EXPECT_FALSE(r3.granted);
+  EXPECT_TRUE(r3.queued);
+}
+
+TEST(RollingBackoffPreallocationTest, RejectsDriftAndEndpointConflictWithoutPartialCommit) {
+  DeadlockYieldPlan plan;
+  plan.robot_id = "robot_1";
+  plan.action = "backoff";
+  plan.station_path = {"b", "c", "d"};
+
+  // 1) 版本/状态漂移：快照后他车拿到无关资源 -> 拒绝且不留部分预占。
+  {
+    RouteLockMap locks{{"route_node:b", "robot_1"}};
+    RouteLockRevisionMap revs{{"route_node:b", 1U}};
+    std::uint64_t next_rev = 1U;
+    std::unordered_set<std::string> blocks;
+    RouteHoldMap holds;
+    RouteWaitQueueMap queues;
+    const BackoffReservationSnapshot snap{locks, revs, blocks, holds, queues};
+    locks["route_node:x"] = "robot_9";
+    revs["route_node:x"] = 2U;
+    next_rev = 2U;
+    const auto res = PrepareRollingBackoffReservation(
+        plan, snap, true, locks, revs, next_rev, blocks, holds, queues);
+    EXPECT_FALSE(res.reserved);
+    EXPECT_EQ(locks.count("route_edge:b__c"), 0U);
+    EXPECT_EQ(locks.count("route_node:c"), 0U);
+    EXPECT_EQ(locks.count("route_node:d"), 0U);
+  }
+
+  // 2) 终点冲突（route_node:d 被 robot_4 占用）-> 拒绝且中间段 b__c/c 不留部分占用。
+  {
+    RouteLockMap locks{{"route_node:b", "robot_1"}, {"route_node:d", "robot_4"}};
+    RouteLockRevisionMap revs{{"route_node:b", 1U}, {"route_node:d", 2U}};
+    std::uint64_t next_rev = 2U;
+    std::unordered_set<std::string> blocks;
+    RouteHoldMap holds;
+    RouteWaitQueueMap queues;
+    const BackoffReservationSnapshot snap{locks, revs, blocks, holds, queues};
+    const auto res = PrepareRollingBackoffReservation(
+        plan, snap, true, locks, revs, next_rev, blocks, holds, queues);
+    EXPECT_FALSE(res.reserved);
+    EXPECT_EQ(locks.count("route_edge:b__c"), 0U);
+    EXPECT_EQ(locks.count("route_node:c"), 0U);
+    EXPECT_EQ(locks.at("route_node:d"), "robot_4");
+  }
+}
+
 }  // namespace robot_tasks

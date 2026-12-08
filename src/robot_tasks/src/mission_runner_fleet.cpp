@@ -597,6 +597,12 @@ void MissionRunnerNode::PreviewFleetStationTask(
 void MissionRunnerNode::SubmitFleetStationTask(
     const std::shared_ptr<robot_interfaces_fleet::srv::SubmitFleetStationTask::Request>& request,
     const std::shared_ptr<robot_interfaces_fleet::srv::SubmitFleetStationTask::Response>& response) {
+  if (HealthDispatchBlocked()) {
+    response->success = false;
+    response->message = "new remote fleet dispatch paused by /system_health/speed_cap";
+    response->queue_size = static_cast<int>(mission_queue_.size());
+    return;
+  }
   if (restart_recovery_required_) {
     response->success = false;
     response->message = "remote task dispatch requires restart reconciliation";

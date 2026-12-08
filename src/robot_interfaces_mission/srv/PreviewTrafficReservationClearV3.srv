@@ -1,0 +1,10 @@
+string resource_id
+---
+bool found
+uint64 service_epoch
+string owner_id
+string[] resource_ids
+uint64[] resource_revisions
+string[] unreconciled_resource_ids
+string[] resume_robot_ids
+string message

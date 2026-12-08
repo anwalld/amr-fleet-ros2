@@ -88,6 +88,7 @@ MainWindow::MainWindow(DataSource* source, MonotonicMsFn clock, QWidget* parent,
   }
 
   connect(source_, &DataSource::graphReceived, scene_, &MapScene::setGraph);
+  scene_->setPoseSource(source_);
   connect(source_, &DataSource::poseReceived, scene_, &MapScene::setPose);
   connect(source_, &DataSource::trafficReceived, scene_, &MapScene::setTraffic);
   connect(source_, &DataSource::trafficReceived, traffic_panel_, &TrafficPanel::setTraffic);

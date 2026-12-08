@@ -2,8 +2,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -12,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "action_msgs/srv/cancel_goal.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav2_msgs/action/follow_waypoints.hpp"
 #include "nav2_msgs/action/navigate_to_pose.hpp"
@@ -25,8 +28,11 @@
 #include "robot_interfaces/msg/task_status.hpp"
 #include "robot_interfaces_core/srv/get_statistics.hpp"
 #include "robot_interfaces_mission/srv/set_sequence_pause.hpp"
+#include "robot_tasks/action_lifecycle_manager.hpp"
+#include "robot_tasks/motion_epoch_sync.hpp"
 #include "robot_tasks/nav2_goal_step.hpp"
 #include "robot_tasks/sequence_cancel.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
 using namespace std::chrono_literals;
@@ -60,6 +66,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
         declare_parameter<int>("waypoint_follower_server_timeout_ms", 1000);
     nav2_action_name_ = declare_parameter<std::string>("nav2_action_name", "/navigate_to_pose");
     nav2_server_timeout_ms_ = declare_parameter<int>("nav2_server_timeout_ms", 3000);
+    child_cancel_wait_timeout_ms_ = declare_parameter<int>("child_cancel_wait_timeout_ms", 2500);
     simulated_motion_enabled_ = declare_parameter<bool>("simulated_motion_enabled", false);
     simulated_cmd_vel_topic_ =
         declare_parameter<std::string>("simulated_cmd_vel_topic", "/virtual_rc/cmd_vel");
@@ -77,6 +84,35 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     waypoint_follower_client_ =
         rclcpp_action::create_client<FollowWaypoints>(this, waypoint_follower_action_name_);
     nav2_client_ = rclcpp_action::create_client<NavigateToPose>(this, nav2_action_name_);
+    motion_epoch_sync_ = std::make_unique<robot_tasks::MotionEpochSyncClient>(this);
+    child_lifecycle_ = std::make_unique<robot_tasks::ActionLifecycleManager>(
+        [this](const std::string& slot, const std::uint64_t token,
+               const std::shared_ptr<void>& handle) {
+          auto action = std::static_pointer_cast<ChildGoalCancelAction>(handle);
+          if (!action || !action->cancel) {
+            return;
+          }
+          action->cancel([this, slot, token](
+                             const robot_tasks::ActionLifecycleManager::CancelReply reply) {
+            {
+              const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+              const bool applied =
+                  child_lifecycle_ && child_lifecycle_->OnCancelReply(slot, token, reply);
+              if (applied &&
+                  reply != robot_tasks::ActionLifecycleManager::CancelReply::kAccepted &&
+                  motion_epoch_sync_) {
+                motion_epoch_sync_->Seal(true);
+              }
+            }
+            lifecycle_cv_.notify_all();
+          });
+        },
+        [this](const std::string&, const std::uint64_t) {
+          motion_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+          if (motion_epoch_sync_) {
+            motion_epoch_sync_->Seal(true);
+          }
+        });
     simulated_cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>(simulated_cmd_vel_topic_, 10);
     current_goal_pub_ =
         create_publisher<geometry_msgs::msg::PoseStamped>(current_goal_topic_, rclcpp::QoS(1).transient_local());
@@ -89,6 +125,14 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
           simulated_y_ = msg->pose.pose.position.y;
           simulated_yaw_ = YawFromQuaternion(msg->pose.pose.orientation);
           simulated_odom_received_ = true;
+        });
+    emergency_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/emergency_stop/state", 10, [this](std_msgs::msg::Bool::SharedPtr msg) {
+          HandleSafetyInhibitUpdate(true, msg->data);
+        });
+    manual_takeover_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/cmd_vel_mux/manual_takeover", 10, [this](std_msgs::msg::Bool::SharedPtr msg) {
+          HandleSafetyInhibitUpdate(false, msg->data);
         });
     state_pub_ = create_publisher<robot_interfaces::msg::RobotState>("/robot_state", 10);
     task_pub_ = create_publisher<robot_interfaces::msg::TaskStatus>("/task_status", 10);
@@ -115,6 +159,9 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
         [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
           cancelled_ = true;
+          if (motion_epoch_sync_) {
+            motion_epoch_sync_->Seal(true);
+          }
           response->success = true;
           response->message = "mission cancellation requested";
         });
@@ -127,8 +174,12 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     action_server_ = rclcpp_action::create_server<NavigateSequence>(
         this, "/navigate_sequence",
         [this](const auto& id, const auto goal) { return HandleGoal(id, goal); },
-        [](const auto) {
+        [this](const auto) {
           // 不在这里置 cancelled_：本回调返回之后目标才进入 CANCELING，各循环只看 is_canceling()。
+          // 立即封住旧代次并置位 cancel_pending，防止在途速度帧继续放行。
+          if (motion_epoch_sync_) {
+            motion_epoch_sync_->Seal(true);
+          }
           return rclcpp_action::CancelResponse::ACCEPT;
         },
         [this](const auto goal_handle) {
@@ -148,12 +199,18 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
             }
           });
         });
-    timer_ = create_wall_timer(200ms, [this]() { PublishState(); });
+    timer_ = create_wall_timer(200ms, [this]() {
+      PublishState();
+      if (motion_epoch_sync_) {
+        motion_epoch_sync_->SyncPending();
+      }
+    });
   }
 
   ~NavigateSequenceServerNode() override {
     cancelled_ = true;
     InvalidateActiveChildGoalToken();
+    lifecycle_cv_.notify_all();
     if (worker_.joinable()) {
       worker_.join();
     }
@@ -186,18 +243,164 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     bool invalidated_ = false;
   };
 
+  struct ChildGoalCancelAction {
+    std::function<bool(std::function<void(robot_tasks::ActionLifecycleManager::CancelReply)>)>
+        cancel;
+  };
+
+  bool HasChildControlledWait() {
+    const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return child_lifecycle_ && child_lifecycle_->HasControlledWait("child_goal");
+  }
+
+  robot_tasks::ActionLifecycleManager::Token StartChildLifecycleRequest() {
+    const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return child_lifecycle_->StartRequest("child_goal");
+  }
+
+  void HaltChildLifecycleSlot() {
+    const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (child_lifecycle_) {
+      child_lifecycle_->HaltSlot("child_goal");
+    }
+  }
+
+  template <typename ActionT>
+  void OnChildGoalResponse(
+      rclcpp_action::Client<ActionT>& client,
+      const robot_tasks::ActionLifecycleManager::Token token,
+      const typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr& handle) {
+    std::shared_ptr<void> wrapped;
+    if (handle) {
+      auto action = std::make_shared<ChildGoalCancelAction>();
+      action->cancel =
+          [this, &client, handle](
+              std::function<void(robot_tasks::ActionLifecycleManager::CancelReply)> on_reply) {
+            if (!rclcpp::ok()) {
+              return false;
+            }
+            try {
+              client.async_cancel_goal(
+                  handle,
+                  [on_reply = std::move(on_reply)](
+                      const typename rclcpp_action::Client<ActionT>::CancelResponse::SharedPtr
+                          resp) {
+                    using CancelGoalResp = action_msgs::srv::CancelGoal::Response;
+                    auto reply = robot_tasks::ActionLifecycleManager::CancelReply::kUnresolved;
+                    if (resp) {
+                      if (resp->return_code == CancelGoalResp::ERROR_NONE ||
+                          resp->return_code == CancelGoalResp::ERROR_GOAL_TERMINATED) {
+                        reply = robot_tasks::ActionLifecycleManager::CancelReply::kAccepted;
+                      } else {
+                        reply = robot_tasks::ActionLifecycleManager::CancelReply::kRejected;
+                      }
+                    }
+                    on_reply(reply);
+                  });
+              return true;
+            } catch (const rclcpp_action::exceptions::UnknownGoalHandleError&) {
+              RCLCPP_DEBUG(get_logger(), "Nav2 child goal already terminated before cancel");
+              return false;
+            }
+          };
+      wrapped = std::move(action);
+    }
+    {
+      const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (child_lifecycle_) {
+        child_lifecycle_->OnGoalResponse("child_goal", token, std::move(wrapped));
+        if (!handle && !child_lifecycle_->HasControlledWait("child_goal") &&
+            !active_.load() && motion_epoch_sync_) {
+          motion_epoch_sync_->ClearCancelPending();
+        }
+      }
+    }
+    lifecycle_cv_.notify_all();
+  }
+
+  void OnChildLifecycleTerminal(const robot_tasks::ActionLifecycleManager::Token token) {
+    {
+      const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (child_lifecycle_) {
+        child_lifecycle_->OnTerminal("child_goal", token);
+        const bool still_holding = child_lifecycle_->HasControlledWait("child_goal");
+        if (!still_holding && !active_.load() && motion_epoch_sync_) {
+          motion_epoch_sync_->ClearCancelPending();
+        }
+      }
+    }
+    lifecycle_cv_.notify_all();
+  }
+
+  void WaitForChildCancelSettlement(const robot_tasks::ActionLifecycleManager::Token token) {
+    const auto timeout = std::chrono::milliseconds(std::max(0, child_cancel_wait_timeout_ms_));
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    lifecycle_cv_.wait_until(lock, deadline, [this, token]() {
+      if (!rclcpp::ok() || !child_lifecycle_) {
+        return true;
+      }
+      if (!child_lifecycle_->HasControlledWait("child_goal")) {
+        return true;
+      }
+      const auto status = child_lifecycle_->GetStatus("child_goal", token);
+      return status.has_value() && status->cancel_reply.has_value() &&
+             *status->cancel_reply ==
+                 robot_tasks::ActionLifecycleManager::CancelReply::kRejected;
+    });
+  }
+
   void InvalidateActiveChildGoalToken() {
     active_child_goal_token_.fetch_add(1U, std::memory_order_acq_rel);
+    motion_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+    HaltChildLifecycleSlot();
+  }
+
+  bool IsSafetyInhibited() const {
+    return emergency_stop_active_.load(std::memory_order_acquire) ||
+           manual_takeover_active_.load(std::memory_order_acquire);
+  }
+
+  void HandleSafetyInhibitUpdate(const bool is_estop, const bool active) {
+    const std::lock_guard<std::mutex> lock(goal_control_mutex_);
+    auto& flag = is_estop ? emergency_stop_active_ : manual_takeover_active_;
+    const bool was_inhibited = IsSafetyInhibited();
+    const bool prev = flag.exchange(active, std::memory_order_acq_rel);
+    if (prev == active) {
+      return;
+    }
+    const bool now_inhibited = IsSafetyInhibited();
+    if (active) {
+      motion_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+      if (motion_epoch_sync_) {
+        motion_epoch_sync_->Seal(HasChildControlledWait());
+      }
+      return;
+    }
+    if (was_inhibited && !now_inhibited && active_.load() && !IsPaused() &&
+        !HasChildControlledWait() && motion_epoch_sync_) {
+      const auto epoch = motion_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+      motion_epoch_sync_->ActivateEpoch(epoch);
+    }
   }
 
   template <typename ResponseT>
   void SetPaused(const bool paused, const std::shared_ptr<ResponseT> response) {
+    const std::lock_guard<std::mutex> lock(goal_control_mutex_);
     if (!paused && managed_pause_) {
       response->success = false;
       response->message = "mission remains paused by mission runner";
       return;
     }
     legacy_pause_ = paused;
+    if (motion_epoch_sync_) {
+      if (IsPaused()) {
+        motion_epoch_sync_->Seal(HasChildControlledWait());
+      } else if (active_.load() && !HasChildControlledWait() && !IsSafetyInhibited()) {
+        const auto epoch = motion_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        motion_epoch_sync_->ActivateEpoch(epoch);
+      }
+    }
     response->success = true;
     response->message = paused ? "mission paused" : "mission resumed";
   }
@@ -221,6 +424,14 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     }
     pause_revision_ = request.revision;
     managed_pause_ = request.paused;
+    const auto epoch = motion_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    if (motion_epoch_sync_) {
+      if (IsPaused()) {
+        motion_epoch_sync_->Seal(HasChildControlledWait());
+      } else if (active_.load() && !HasChildControlledWait() && !IsSafetyInhibited()) {
+        motion_epoch_sync_->ActivateEpoch(epoch);
+      }
+    }
     response.revision = pause_revision_;
     response.paused = IsPaused();
     response.success = true;
@@ -231,10 +442,17 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
   void CompleteGoal(Complete complete) {
     InvalidateActiveChildGoalToken();
     complete();
-    const std::lock_guard<std::mutex> lock(goal_control_mutex_);
-    active_goal_id_.reset();
-    managed_pause_ = false;
-    active_ = false;
+    {
+      const std::lock_guard<std::mutex> lock(goal_control_mutex_);
+      active_goal_id_.reset();
+      managed_pause_ = false;
+      active_ = false;
+    }
+    const std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    const bool holding = child_lifecycle_ && child_lifecycle_->HasControlledWait("child_goal");
+    if (motion_epoch_sync_) {
+      motion_epoch_sync_->Seal(holding);
+    }
   }
 
   template <typename ResponseT>
@@ -262,6 +480,14 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       RCLCPP_WARN(get_logger(), "reject empty navigate sequence goal");
       return rclcpp_action::GoalResponse::REJECT;
     }
+    if (HasChildControlledWait()) {
+      RCLCPP_WARN(get_logger(),
+                  "reject navigate sequence while previous Nav2 child goal cancellation is pending");
+      if (motion_epoch_sync_) {
+        motion_epoch_sync_->Seal(true);
+      }
+      return rclcpp_action::GoalResponse::REJECT;
+    }
     if (active_.exchange(true)) {
       RCLCPP_WARN(get_logger(), "reject navigate sequence while another mission is active");
       return rclcpp_action::GoalResponse::REJECT;
@@ -269,6 +495,10 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     active_goal_id_ = id;
     pause_revision_ = 0;
     cancelled_ = false;
+    const auto epoch = motion_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    if (motion_epoch_sync_ && !IsPaused() && !IsSafetyInhibited()) {
+      motion_epoch_sync_->ActivateEpoch(epoch);
+    }
     RCLCPP_INFO(get_logger(), "accept navigate sequence goal: waypoints=%zu", goal->goals.size());
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
@@ -409,6 +639,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
 
     ScopedChildGoalToken token_guard(active_child_goal_token_);
     const auto goal_token = token_guard.token();
+    const auto child_token = StartChildLifecycleRequest();
     auto goal_options = rclcpp_action::Client<NavigateToPose>::SendGoalOptions();
     goal_options.feedback_callback =
         [this, sequence_handle, goal_token](
@@ -421,15 +652,23 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
               sequence_handle,
               "distance remaining: " + std::to_string(feedback->distance_remaining));
         };
-    const auto abandoned = AttachLateCancelGuard(*nav2_client_, goal_options);
+    goal_options.goal_response_callback =
+        [this, child_token](const GoalHandleNavigateToPose::SharedPtr& handle) {
+          OnChildGoalResponse(*nav2_client_, child_token, handle);
+        };
+    goal_options.result_callback =
+        [this, child_token](const GoalHandleNavigateToPose::WrappedResult&) {
+          OnChildLifecycleTerminal(child_token);
+        };
 
     auto goal_future = nav2_client_->async_send_goal(nav2_goal, goal_options);
     if (!AwaitGoalResponse(goal_future, sequence_handle, "waiting for Nav2 goal acceptance")) {
       token_guard.Invalidate();
-      AbandonGoalWait(*nav2_client_, goal_future, abandoned);
+      HaltChildLifecycleSlot();
       return Nav2GoalStep::kStop;
     }
     auto nav2_goal_handle = goal_future.get();
+    OnChildGoalResponse(*nav2_client_, child_token, nav2_goal_handle);
     if (!nav2_goal_handle) {
       token_guard.Invalidate();
       PublishSequenceFeedback(sequence_handle, "failed", "Nav2 rejected goal");
@@ -451,12 +690,14 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       switch (step) {
         case Nav2GoalStep::kStop:
           token_guard.Invalidate();
-          CancelGoal(*nav2_client_, nav2_goal_handle);
+          HaltChildLifecycleSlot();
+          WaitForChildCancelSettlement(child_token);
           return step;
         case Nav2GoalStep::kSucceed:
         case Nav2GoalStep::kFail:
         case Nav2GoalStep::kResend:
           token_guard.Invalidate();
+          OnChildLifecycleTerminal(child_token);
           return step;
         case Nav2GoalStep::kCancelForPause:
           CancelGoal(*nav2_client_, nav2_goal_handle);
@@ -477,6 +718,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       }
     }
     token_guard.Invalidate();
+    HaltChildLifecycleSlot();
     return Nav2GoalStep::kStop;
   }
 
@@ -491,36 +733,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
     }
   }
 
-  template <typename ActionT>
-  std::shared_ptr<std::atomic_bool> AttachLateCancelGuard(
-      rclcpp_action::Client<ActionT>& client,
-      typename rclcpp_action::Client<ActionT>::SendGoalOptions& goal_options) {
-    auto abandoned = std::make_shared<std::atomic_bool>(false);
-    goal_options.goal_response_callback =
-        [this, &client, abandoned](
-            const typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr& handle) {
-          if (abandoned->load() && handle && rclcpp::ok()) {
-            RCLCPP_WARN(get_logger(), "Cancelling late-accepted Nav2 goal after sequence cancel");
-            CancelGoal(client, handle);
-          }
-        };
-    return abandoned;
-  }
-
-  template <typename ActionT, typename FutureT>
-  void AbandonGoalWait(rclcpp_action::Client<ActionT>& client,
-                       const FutureT& goal_future,
-                       const std::shared_ptr<std::atomic_bool>& abandoned) {
-    abandoned->store(true);
-    if (goal_future.wait_for(0s) == std::future_status::ready) {
-      auto handle = goal_future.get();
-      if (handle && rclcpp::ok()) {
-        CancelGoal(client, handle);
-      }
-    }
-  }
-
-  // 应答会丢：暂停期间目标没结束就每秒再取消一次；暂停中被取消时退出前也要补一次。
+  // 应答会丢：暂停期间目标没结束就每秒再取消一次；暂停中被取消时退出前先交由状态机。
   template <typename ActionT, typename ResultFutureT>
   void CancelWhilePaused(
       rclcpp_action::Client<ActionT>& client,
@@ -536,7 +749,6 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       status.cancel_due = std::chrono::steady_clock::now() >= next_cancel;
       const auto step = robot_tasks::PlanNav2GoalStep(status);
       if (step == robot_tasks::Nav2GoalStep::kStop) {
-        CancelGoal(client, handle);
         return;
       }
       if (step == robot_tasks::Nav2GoalStep::kCancelForPause) {
@@ -582,6 +794,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       follower_goal.poses.assign(goals.begin() + static_cast<long>(start_index), goals.end());
       ScopedChildGoalToken token_guard(active_child_goal_token_);
       const auto goal_token = token_guard.token();
+      const auto child_token = StartChildLifecycleRequest();
       auto goal_options = rclcpp_action::Client<FollowWaypoints>::SendGoalOptions();
       goal_options.feedback_callback =
           [this, sequence_handle, start_index, goal_token](
@@ -604,15 +817,23 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
                     std::to_string(static_cast<int>(absolute_index)),
                 "following_waypoints");
           };
-      const auto abandoned = AttachLateCancelGuard(*waypoint_follower_client_, goal_options);
+      goal_options.goal_response_callback =
+          [this, child_token](const GoalHandleFollowWaypoints::SharedPtr& handle) {
+            OnChildGoalResponse(*waypoint_follower_client_, child_token, handle);
+          };
+      goal_options.result_callback =
+          [this, child_token](const GoalHandleFollowWaypoints::WrappedResult&) {
+            OnChildLifecycleTerminal(child_token);
+          };
 
       auto goal_future = waypoint_follower_client_->async_send_goal(follower_goal, goal_options);
       if (!AwaitGoalResponse(goal_future, sequence_handle, "waiting for Nav2 FollowWaypoints goal")) {
         token_guard.Invalidate();
-        AbandonGoalWait(*waypoint_follower_client_, goal_future, abandoned);
+        HaltChildLifecycleSlot();
         return false;
       }
       auto follower_handle = goal_future.get();
+      OnChildGoalResponse(*waypoint_follower_client_, child_token, follower_handle);
       if (!follower_handle) {
         token_guard.Invalidate();
         const int remaining = static_cast<int>(goals.size() - start_index);
@@ -629,7 +850,8 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
       while (rclcpp::ok()) {
         if (sequence_handle->is_canceling() || cancelled_) {
           token_guard.Invalidate();
-          CancelGoal(*waypoint_follower_client_, follower_handle);
+          HaltChildLifecycleSlot();
+          WaitForChildCancelSettlement(child_token);
           return false;
         }
         if (IsPaused()) {
@@ -639,12 +861,23 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
           } else {
             CancelWhilePaused(
                 *waypoint_follower_client_, follower_handle, result_future, sequence_handle);
-            if (!StopRequested(sequence_handle) && rclcpp::ok() &&
-                result_future.wait_for(0s) == std::future_status::ready &&
+            if (StopRequested(sequence_handle)) {
+              token_guard.Invalidate();
+              HaltChildLifecycleSlot();
+              WaitForChildCancelSettlement(child_token);
+              return false;
+            }
+            if (!rclcpp::ok()) {
+              token_guard.Invalidate();
+              HaltChildLifecycleSlot();
+              return false;
+            }
+            if (result_future.wait_for(0s) == std::future_status::ready &&
                 result_future.get().code == rclcpp_action::ResultCode::SUCCEEDED) {
               // 暂停瞬间目标恰已成功：直接落入下方结果结算逻辑，不按 current_goal_index_ 重发。
             } else {
               token_guard.Invalidate();
+              OnChildLifecycleTerminal(child_token);
               start_index = static_cast<std::size_t>(std::max(0, current_goal_index_.load()));
               break;
             }
@@ -652,6 +885,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
         }
         if (result_future.wait_for(100ms) == std::future_status::ready) {
           token_guard.Invalidate();
+          OnChildLifecycleTerminal(child_token);
           const auto wrapped = result_future.get();
           const auto remaining = goals.size() - start_index;
           if (wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result) {
@@ -681,6 +915,11 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
         }
         PublishNav2Progress(
             sequence_handle, "Nav2 FollowWaypoints active", "following_waypoints");
+      }
+      if (!rclcpp::ok()) {
+        token_guard.Invalidate();
+        HaltChildLifecycleSlot();
+        return false;
       }
     }
     return true;
@@ -939,6 +1178,7 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
   std::string current_path_topic_;
   int nav2_server_timeout_ms_;
   int waypoint_follower_server_timeout_ms_;
+  int child_cancel_wait_timeout_ms_ = 2500;
   double simulated_goal_tolerance_m_;
   double simulated_goal_timeout_s_;
   double simulated_max_linear_mps_;
@@ -948,11 +1188,18 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
   std::atomic_bool active_{false};
   std::atomic_bool legacy_pause_{false};
   std::atomic_bool managed_pause_{false};
+  std::atomic_bool emergency_stop_active_{false};
+  std::atomic_bool manual_takeover_active_{false};
   std::mutex goal_control_mutex_;
   std::optional<rclcpp_action::GoalUUID> active_goal_id_;
   std::uint64_t pause_revision_ = 0;
   std::atomic_bool cancelled_{false};
   std::atomic<std::uint64_t> active_child_goal_token_{0};
+  std::atomic<std::uint64_t> motion_epoch_{0};
+  std::mutex lifecycle_mutex_;
+  std::condition_variable lifecycle_cv_;
+  std::unique_ptr<robot_tasks::ActionLifecycleManager> child_lifecycle_;
+  std::unique_ptr<robot_tasks::MotionEpochSyncClient> motion_epoch_sync_;
   std::atomic<int> current_goal_index_{0};
   std::atomic<int> total_goals_{0};
   std::string previous_state_ = "initializing";
@@ -965,6 +1212,8 @@ class NavigateSequenceServerNode final : public rclcpp::Node {
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr current_goal_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr current_path_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr simulated_odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_stop_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr manual_takeover_sub_;
   rclcpp::Publisher<robot_interfaces::msg::RobotState>::SharedPtr state_pub_;
   rclcpp::Publisher<robot_interfaces::msg::TaskStatus>::SharedPtr task_pub_;
   rclcpp::Service<robot_interfaces_core::srv::GetStatistics>::SharedPtr v2_stats_srv_;

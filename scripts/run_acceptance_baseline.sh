@@ -79,12 +79,59 @@ if [[ -n "${ACCEPTANCE_TRACE_FILE:-}" ]]; then
 fi
 EOF
 
-# 杀掉一个进程组（先 INT/TERM 给 launch 机会收尾，再 KILL）。
+# 杀掉一个或多个进程组（先 INT/TERM 给 launch 机会收尾，再 KILL，并等待退出）。
+pgid_alive() {
+  local pgid="${1:-}"
+  [[ "${pgid}" =~ ^[0-9]+$ ]] && kill -0 -- "-${pgid}" 2>/dev/null
+}
+
+wait_pgids_exit() {
+  local max_ticks="$1"
+  shift
+  local tick=0 alive=0 pgid
+  while (( tick < max_ticks )); do
+    alive=0
+    for pgid in "$@"; do
+      if pgid_alive "${pgid}"; then
+        alive=1
+        break
+      fi
+    done
+    (( alive == 0 )) && return 0
+    sleep 0.1
+    tick=$((tick + 1))
+  done
+  return 1
+}
+
+stop_process_groups() {
+  local pgids=() pgid
+  for pgid in "$@"; do
+    [[ "${pgid}" =~ ^[0-9]+$ ]] && pgids+=("${pgid}")
+  done
+  [[ ${#pgids[@]} -gt 0 ]] || return 0
+
+  for pgid in "${pgids[@]}"; do
+    kill -INT -- "-${pgid}" 2>/dev/null || true
+  done
+  if ! wait_pgids_exit 30 "${pgids[@]}"; then
+    for pgid in "${pgids[@]}"; do
+      kill -TERM -- "-${pgid}" 2>/dev/null || true
+    done
+    if ! wait_pgids_exit 20 "${pgids[@]}"; then
+      for pgid in "${pgids[@]}"; do
+        kill -KILL -- "-${pgid}" 2>/dev/null || true
+      done
+      wait_pgids_exit 30 "${pgids[@]}" || true
+    fi
+  fi
+  for pgid in "${pgids[@]}"; do
+    wait "${pgid}" 2>/dev/null || true
+  done
+}
+
 kill_group() {
-  local pgid="$1"
-  kill -INT -- "-${pgid}" 2>/dev/null; sleep 3
-  kill -TERM -- "-${pgid}" 2>/dev/null; sleep 2
-  kill -KILL -- "-${pgid}" 2>/dev/null
+  stop_process_groups "${1:-}"
 }
 
 escape_regex() {
@@ -92,7 +139,11 @@ escape_regex() {
 }
 
 # 清掉所有 ROS / Gazebo 相关进程（包括孤儿节点与各 domain 的 ros2 daemon）。
+# 显式隔离模式 KEEP_ROS_DOMAIN_ID=1 时严禁全局 pkill，仅按自身进程组 PGID 清理。
 ros_sweep() {
+  if [[ "${KEEP_ROS_DOMAIN_ID:-0}" == "1" ]]; then
+    return 0
+  fi
   local root_re root_pat
   root_re="$(escape_regex "${ROOT_DIR}")"
   root_pat="[/]${root_re#/}"
@@ -152,6 +203,13 @@ stack_probe() {
 }
 
 STACK_PGID=""
+CASE_PGID=""
+CLEANUP_DONE=0
+record_child_pgid() {
+  local pgid="${1:-}"
+  [[ -n "${ROBOT_CHILD_PGIDS_FILE:-}" && "${pgid}" =~ ^[0-9]+$ ]] || return 0
+  printf '%s\n' "${pgid}" >> "${ROBOT_CHILD_PGIDS_FILE}" 2>/dev/null || true
+}
 stack_up() {
   local stack="$1" tag="$2" cmd
   cmd="$(stack_command "${stack}" "${tag}")" || { echo "[runner] 未知的栈：${stack}" >&2; return 1; }
@@ -159,6 +217,7 @@ stack_up() {
   : > "${OUT_DIR}/_stack__${tag}.log"
   setsid bash -c "${cmd}" >> "${OUT_DIR}/_stack__${tag}.log" 2>&1 < /dev/null &
   STACK_PGID=$!
+  record_child_pgid "${STACK_PGID}"
   ros2 daemon start >/dev/null 2>&1 < /dev/null
   # 连续 3 次探测成功才算就绪，避免 daemon 刚起时的抖动；超时也照常运行用例。
   local t0=${SECONDS} deadline=$(( SECONDS + STACK_WARMUP * 3 )) ready=0 hits=0
@@ -175,10 +234,27 @@ stack_up() {
   sleep 5
 }
 stack_down() {
-  [[ -n "${STACK_PGID}" ]] && kill_group "${STACK_PGID}"
+  [[ -n "${STACK_PGID}" ]] && stop_process_groups "${STACK_PGID}"
   STACK_PGID=""
 }
-trap 'stack_down; ros_sweep' EXIT
+cleanup() {
+  if [[ "${CLEANUP_DONE}" == "1" ]]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
+  local pgids=()
+  [[ -n "${CASE_PGID}" ]] && pgids+=("${CASE_PGID}")
+  [[ -n "${STACK_PGID}" ]] && pgids+=("${STACK_PGID}")
+  if [[ ${#pgids[@]} -gt 0 ]]; then
+    stop_process_groups "${pgids[@]}"
+  fi
+  CASE_PGID=""
+  STACK_PGID=""
+  ros_sweep
+}
+trap 'cleanup' EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
 
 ros_sweep
 pass=0; fail=0
@@ -191,9 +267,14 @@ for suite in "${SUITES[@]}"; do
     : > "${trace}"
 
     case "${stack}" in
-      none|self) unset ROS_DOMAIN_ID ;;
+      none|self)
+        if [[ "${KEEP_ROS_DOMAIN_ID:-0}" != "1" ]]; then
+          unset ROS_DOMAIN_ID
+        fi ;;
       *)
-        export ROS_DOMAIN_ID="$(( RANDOM % 150 + 50 ))"
+        if [[ "${KEEP_ROS_DOMAIN_ID:-0}" != "1" ]]; then
+          export ROS_DOMAIN_ID="$(( RANDOM % 150 + 50 ))"
+        fi
         stack_up "${stack}" "${tag}" ;;
     esac
 
@@ -201,11 +282,13 @@ for suite in "${SUITES[@]}"; do
     ACCEPTANCE_TRACE_FILE="${trace}" BASH_ENV="${XTRACE_INIT}" \
       setsid timeout --kill-after=30 "${timeout_s}" "${SCRIPT_DIR}/check_robot.sh" "${suite}" "${c}" \
       > "${log}" 2>&1 < /dev/null &
-    case_pgid=$!
-    wait "${case_pgid}"
+    CASE_PGID=$!
+    record_child_pgid "${CASE_PGID}"
+    wait "${CASE_PGID}"
     rc=$?
     secs=$(( $(date +%s) - start ))
-    kill_group "${case_pgid}" 2>/dev/null
+    kill_group "${CASE_PGID}" 2>/dev/null
+    CASE_PGID=""
     stack_down
     ros_sweep
 

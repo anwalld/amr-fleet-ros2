@@ -680,4 +680,145 @@ DeadlockTrackUpdate TrackDeadlocks(
   return update;
 }
 
+namespace {
+
+bool WaitQueuesEqual(const RouteWaitQueueMap& lhs, const RouteWaitQueueMap& rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (const auto& [res, lq] : lhs) {
+    const auto it = rhs.find(res);
+    if (it == rhs.end() || it->second.size() != lq.size()) {
+      return false;
+    }
+    const auto& rq = it->second;
+    for (std::size_t i = 0; i < lq.size(); ++i) {
+      if (lq[i].robot_id != rq[i].robot_id || lq[i].from_station != rq[i].from_station ||
+          lq[i].to_station != rq[i].to_station || lq[i].priority != rq[i].priority ||
+          lq[i].sequence != rq[i].sequence || lq[i].resource_ids != rq[i].resource_ids) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool HoldsEqual(const RouteHoldMap& lhs, const RouteHoldMap& rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (const auto& [res, lh] : lhs) {
+    const auto it = rhs.find(res);
+    if (it == rhs.end() || it->second.robot_id != lh.robot_id ||
+        it->second.priority != lh.priority) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool BackoffStateMatchesSnapshot(
+    const BackoffReservationSnapshot& snapshot,
+    const RouteLockMap& route_locks,
+    const RouteLockRevisionMap& route_lock_revisions,
+    const std::unordered_set<std::string>& manual_route_blocks,
+    const RouteHoldMap& route_holds,
+    const RouteWaitQueueMap& route_wait_queues) {
+  return snapshot.route_locks == route_locks &&
+         snapshot.route_lock_revisions == route_lock_revisions &&
+         snapshot.manual_route_blocks == manual_route_blocks &&
+         HoldsEqual(snapshot.route_holds, route_holds) &&
+         WaitQueuesEqual(snapshot.route_wait_queues, route_wait_queues);
+}
+
+BackoffPreallocationResult PrepareRollingBackoffReservation(
+    const DeadlockYieldPlan& plan,
+    const BackoffReservationSnapshot& expected_snapshot,
+    const bool include_intersection_locks,
+    RouteLockMap& route_locks,
+    RouteLockRevisionMap& route_lock_revisions,
+    std::uint64_t& next_revision,
+    const std::unordered_set<std::string>& manual_route_blocks,
+    const RouteHoldMap& route_holds,
+    const RouteWaitQueueMap& route_wait_queues) {
+  BackoffPreallocationResult result;
+  if (plan.action != "backoff" || plan.robot_id.empty() || plan.station_path.size() < 2U) {
+    result.message = "invalid backoff plan for full-path preallocation";
+    return result;
+  }
+  if (!BackoffStateMatchesSnapshot(
+          expected_snapshot, route_locks, route_lock_revisions, manual_route_blocks, route_holds,
+          route_wait_queues)) {
+    result.message = "authoritative traffic state changed before backoff preallocation commit";
+    return result;
+  }
+  // 退路全资源必须包含所有冲突边、途经站点与避让终点。
+  auto resources = BuildRoutePathResourceIds(plan.station_path, true);
+  if (!include_intersection_locks) {
+    // 即使全局关闭路口锁，也确保至少保护每条边与避让终点。
+    const auto dest_node = RouteNodeLockId(plan.station_path.back());
+    if (std::find(resources.begin(), resources.end(), dest_node) == resources.end()) {
+      resources.push_back(dest_node);
+    }
+  }
+  if (resources.empty()) {
+    result.message = "empty backoff resource list";
+    return result;
+  }
+  // 校验所有资源无并发占用、无封路、无他车暂扣（全有或全无）。
+  for (const auto& res_id : resources) {
+    if (manual_route_blocks.count(res_id) != 0U) {
+      result.message = "backoff resource manually blocked: " + res_id;
+      return result;
+    }
+    const auto lock_it = route_locks.find(res_id);
+    if (lock_it != route_locks.end() && lock_it->second != plan.robot_id) {
+      result.message = "backoff resource already locked by " + lock_it->second + ": " + res_id;
+      return result;
+    }
+    const auto hold_it = route_holds.find(res_id);
+    if (hold_it != route_holds.end() && hold_it->second.robot_id != plan.robot_id) {
+      result.message = "backoff resource held by " + hold_it->second.robot_id + ": " + res_id;
+      return result;
+    }
+  }
+  // 全部校验通过后再检查代次上界并写入候选锁表，确保零部分提交。
+  std::uint64_t new_allocs = 0U;
+  for (const auto& res_id : resources) {
+    const auto lock_it = route_locks.find(res_id);
+    const auto rev_it = route_lock_revisions.find(res_id);
+    if (!(lock_it != route_locks.end() && lock_it->second == plan.robot_id &&
+          rev_it != route_lock_revisions.end() && rev_it->second != 0U)) {
+      ++new_allocs;
+    }
+  }
+  if (new_allocs > std::numeric_limits<std::uint64_t>::max() - next_revision) {
+    result.message = "route lock revision exhausted during backoff preallocation";
+    return result;
+  }
+  std::vector<std::uint64_t> assigned_revs;
+  assigned_revs.reserve(resources.size());
+  for (const auto& res_id : resources) {
+    const auto lock_it = route_locks.find(res_id);
+    const auto rev_it = route_lock_revisions.find(res_id);
+    if (lock_it != route_locks.end() && lock_it->second == plan.robot_id &&
+        rev_it != route_lock_revisions.end() && rev_it->second != 0U) {
+      assigned_revs.push_back(rev_it->second);
+    } else {
+      const std::uint64_t new_rev = ++next_revision;
+      route_locks[res_id] = plan.robot_id;
+      route_lock_revisions[res_id] = new_rev;
+      assigned_revs.push_back(new_rev);
+    }
+  }
+  result.reserved = true;
+  result.resource_ids = std::move(resources);
+  result.resource_revisions = std::move(assigned_revs);
+  result.message = "preallocated " + std::to_string(result.resource_ids.size()) +
+                   " backoff resource(s) for " + plan.robot_id;
+  return result;
+}
+
 }  // namespace robot_tasks

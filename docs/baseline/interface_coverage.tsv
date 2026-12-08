@@ -132,11 +132,14 @@ service	/v2/unblock_station_route	robot_tasks/traffic_service	amr_sim:task_dashb
 service	/v2/update_fleet_robot_state	robot_tasks/mission_runner_node	amr_sim:robot2,amr_sim:traffic_wait,business:fleet_dispatch,business:remote_fleet,ops:rest_workflow	
 service	/v2/update_remote_task_state	robot_tasks/mission_runner_node	business:remote_fleet,ops:rest_workflow	
 service	/v2/validate_site_config	robot_tasks/site_config_manager_node	ops:site_config_validation	
+service	/v3/clear_traffic_reservation_if_matches	robot_tasks/traffic_service	safety:motion_epoch_health_latch	按 owner 整组绑定 epoch 与 revision 人工清场
+service	/v3/preview_traffic_reservation_clear	robot_tasks/traffic_service	safety:motion_epoch_health_latch	预览未对账路权与 epoch/revision
 topic	/chassis/state	robot_hardware/chassis_driver_node	mission:preflight,ops:topics,ops:udp_chassis,safety:low_battery_dock	
 topic	/cmd_vel	robot_teleop/cmd_vel_mux_node,robot_teleop/cmd_vel_safety_gate_node	amr_sim:robot2,ops:topics,ops:udp_chassis,safety:dynamic_speed,safety:obstacle_stop,safety:system_health	
 topic	/cmd_vel_mux/active_source	robot_teleop/cmd_vel_mux_node,robot_teleop/cmd_vel_safety_gate_node	ops:topics	
 topic	/cmd_vel_mux/manual_takeover	robot_teleop/cmd_vel_mux_node,robot_teleop/cmd_vel_safety_gate_node	ops:manual_takeover	
 topic	/cmd_vel_mux/manual_takeover_lock	robot_teleop/cmd_vel_safety_gate_node	ops:manual_takeover	
+topic	/cmd_vel_stamped	robot_path_tracking/pure_pursuit_controller_node	safety:motion_epoch_health_latch	带 motion_epoch 与时钟域速度指令
 topic	/emergency_stop/state	robot_teleop/cmd_vel_mux_node,robot_teleop/cmd_vel_safety_gate_node	ops:topics,safety:fault_supervisor	
 topic	/experiment/statistics	robot_experiments/experiment_runner_node	ops:path_tracking	
 topic	/fault_supervisor/state	robot_utils/fault_supervisor_node	safety:fault_supervisor	
@@ -151,12 +154,14 @@ topic	/map_manager/catalog	robot_navigation/map_manager_node	ops:map_manager
 topic	/map_manager/state	robot_navigation/map_manager_node	ops:map_manager	
 topic	/map_manager/zones	robot_navigation/map_manager_node	ops:map_manager,ops:map_zones	
 topic	/mission_runner/state	robot_tasks/mission_runner_node	business:fleet_dispatch,business:order,business:scenario_station_sequence,business:scenario_tasks,business:scenario_workflows,business:vda5050_adapter,facility:actions,facility:charging,mission:action_result,mission:events,mission:queue,mission:queue_control,mission:recovery,mission:reprioritize,mission:return_to_dock,mission:runner,mission:station_order_batch,mission:station_sequence,mission:station_transport,mission:transport_order,mission:workflow_pause_resume,safety:localization_auto_recovery,safety:low_battery_dock,safety:obstacle_recovery,safety:opportunity_charging,safety:relocalization	
+topic	/muxed_cmd_vel_stamped	robot_teleop/cmd_vel_mux_node	safety:motion_epoch_health_latch	透传带代次速度指令至安全门控
 topic	/payload/state	robot_tasks/mission_runner_node	amr_sim:task_dashboard,mission:payload,mission:top_module	
 topic	/rc/joy	robot_teleop/virtual_rc_node	ops:manual_takeover	
 topic	/reference_path	robot_path_tracking/path_publisher_node	ops:path_tracking	
 topic	/robot_state	robot_tasks/navigate_sequence_server_node	ops:topics	
 topic	/safety_state	robot_tasks/mission_runner_node	amr_sim:default,amr_sim:task_dashboard,safety:dynamic_speed,safety:obstacle_recovery,safety:obstacle_stop	
 topic	/system_health	robot_utils/system_monitor_node	safety:fault_supervisor,safety:system_health	
+topic	/system_health/speed_cap	robot_utils/system_monitor_node	safety:motion_epoch_health_latch	锁存式健康限速与停派新单
 topic	/task_status	robot_tasks/navigate_sequence_server_node	ops:topics	
 topic	/teleop_cmd_vel	robot_teleop/virtual_rc_node	safety:dynamic_speed	
 topic	/tracking_cmd_vel	robot_path_tracking/pure_pursuit_controller_node,robot_path_tracking/stanley_controller_node	ops:path_tracking	

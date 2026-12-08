@@ -25,6 +25,7 @@ find_package(robot_navigation REQUIRED)
 find_package(behaviortree_cpp REQUIRED)
 
 add_library(robot_tasks_mission_profile
+  src/action_lifecycle_manager.cpp
   src/business_order_catalog.cpp
   src/dock_catalog.cpp
   src/docking_workflow.cpp
@@ -56,8 +57,10 @@ add_library(robot_tasks_mission_profile
   src/station_transport_workflow.cpp
   src/station_catalog.cpp
   src/submit_order_router.cpp
+  src/swept_envelope.cpp
   src/traffic_deadlock.cpp
   src/traffic_reservation.cpp
+  src/traffic_wal_store.cpp
   src/workflow_control.cpp)
 target_include_directories(robot_tasks_mission_profile PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -66,6 +69,7 @@ target_link_libraries(robot_tasks_mission_profile robot_navigation::robot_naviga
 ament_target_dependencies(robot_tasks_mission_profile robot_navigation)
 
 add_library(robot_tasks_behavior_trees
+  src/async_mission_bt_executor.cpp
   src/docking_behavior_tree.cpp
   src/facility_behavior_tree.cpp
   src/mission_queue_behavior_tree.cpp
@@ -86,6 +90,7 @@ target_link_libraries(
 
 add_executable(navigate_sequence_server_node src/navigate_sequence_server_node.cpp)
 target_include_directories(navigate_sequence_server_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(navigate_sequence_server_node robot_tasks_mission_profile)
 ament_target_dependencies(navigate_sequence_server_node
   rclcpp rclcpp_action geometry_msgs nav_msgs nav2_msgs std_msgs std_srvs robot_interfaces robot_interfaces_core robot_interfaces_mission)
 
@@ -105,6 +110,9 @@ target_link_libraries(site_config_manager_node robot_tasks_mission_profile)
 ament_target_dependencies(site_config_manager_node
   rclcpp robot_interfaces robot_interfaces_site robot_navigation)
 
+add_executable(initialize_traffic_snapshot src/initialize_traffic_snapshot.cpp)
+target_link_libraries(initialize_traffic_snapshot robot_tasks_mission_profile)
+
 install(TARGETS robot_tasks_mission_profile
   EXPORT export_robot_tasks_mission_profile
   ARCHIVE DESTINATION lib
@@ -118,6 +126,7 @@ install(TARGETS robot_tasks_behavior_trees
   RUNTIME DESTINATION bin)
 
 install(TARGETS navigate_sequence_server_node mission_runner_node site_config_manager_node
+  initialize_traffic_snapshot
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY include/
@@ -204,6 +213,29 @@ if(BUILD_TESTING)
   ament_target_dependencies(traffic_clear_service_test rclcpp robot_interfaces_mission)
   ament_add_gtest(traffic_deadlock_test test/traffic_deadlock_test.cpp)
   target_link_libraries(traffic_deadlock_test robot_tasks_mission_profile)
+
+  add_executable(traffic_wal_store_test test/traffic_wal_store_test.cpp)
+  target_link_libraries(traffic_wal_store_test robot_tasks_mission_profile)
+  add_test(NAME traffic_wal_store_test
+    COMMAND traffic_wal_store_test "${CMAKE_CURRENT_BINARY_DIR}")
+
+  add_executable(swept_envelope_test test/swept_envelope_test.cpp)
+  target_link_libraries(swept_envelope_test robot_tasks_mission_profile)
+  add_test(NAME swept_envelope_test COMMAND swept_envelope_test)
+
+  add_executable(action_lifecycle_manager_test test/action_lifecycle_manager_test.cpp)
+  target_link_libraries(action_lifecycle_manager_test robot_tasks_mission_profile)
+  add_test(NAME action_lifecycle_manager_test COMMAND action_lifecycle_manager_test)
+
+  add_executable(async_mission_bt_executor_test test/async_mission_bt_executor_test.cpp)
+  target_link_libraries(async_mission_bt_executor_test robot_tasks_behavior_trees)
+  add_test(NAME async_mission_bt_executor_test COMMAND async_mission_bt_executor_test)
+
+  set_tests_properties(
+    traffic_wal_store_test swept_envelope_test
+    action_lifecycle_manager_test async_mission_bt_executor_test
+    PROPERTIES TIMEOUT 60)
+
   ament_add_gtest(docking_workflow_test test/docking_workflow_test.cpp)
   target_link_libraries(docking_workflow_test robot_tasks_mission_profile)
   ament_add_gtest(docking_behavior_tree_test test/docking_behavior_tree_test.cpp)

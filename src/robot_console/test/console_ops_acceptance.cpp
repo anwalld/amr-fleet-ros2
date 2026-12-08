@@ -78,9 +78,6 @@ class ConsoleOpsAcceptance : public QObject {
             [this](const auto& snapshot) { snapshot_ = snapshot; });
     connect(bridge_.get(), &DataSource::trafficReceived, this,
             [this](const auto& traffic) { traffic_ = traffic; });
-    connect(bridge_.get(), &DataSource::poseReceived, this, [this](const PoseSample& pose) {
-      poses_.insert(pose.robot, pose);
-    });
     window_->show();
     bridge_->start();
   }
@@ -314,6 +311,7 @@ class ConsoleOpsAcceptance : public QObject {
   }
 
   void alarm_sim_stop() {
+    const auto robot_pose = [this] { return bridge_->latestPose(QStringLiteral("robot_1")); };
     auto* status = field<QLabel>("fleetStopStatus");
     QVERIFY(until([&] { return status->text() == QStringLiteral("仿真停止已设置"); }, 15000));
     auto confirm = [this] { scheduleModalConfirmation(QMessageBox::Yes); };
@@ -325,36 +323,49 @@ class ConsoleOpsAcceptance : public QObject {
     QVERIFY(trigger("releaseFleetSim"));
     QVERIFY(accepted(0));
     QVERIFY(until([&] { return status->text() == QStringLiteral("仿真停止已解除"); }));
-    QVERIFY(until([&] { return snapshot_.fleet_robot_ids.contains("robot_2") && poses_.contains("robot_1"); }, 30000));
+    QVERIFY(until([&] { return snapshot_.fleet_robot_ids.contains("robot_2") && robot_pose().has_value(); }, 30000));
     QVERIFY(setFleetEnabled("robot_2", false));
     // 发布前两条结果属于正式的释放请求和搬运请求。
     QVERIFY(readyStations("receiving", "storage"));
     QVERIFY(trigger("submitTransport"));
     const QString task = lastTarget();
     QVERIFY(accepted(1));
-    QVERIFY(until([&] { return std::abs(poses_.value("robot_1").vx) > 0.1; }, 30000));
+    QVERIFY(until([&] {
+      const auto pose = robot_pose();
+      return pose && std::abs(pose->vx) > 0.1;
+    }, 30000));
     QVERIFY(trigger("stopFleetSim"));
     QVERIFY(accepted(2));
+    std::optional<PoseSample> stopped;
     QVERIFY(until([&] {
-      return status->text() == QStringLiteral("仿真停止已设置") &&
-             std::abs(poses_.value("robot_1").vx) < 0.001 &&
-             std::abs(poses_.value("robot_1").wz) < 0.001;
+      if (stopped) return true;
+      const auto pose = robot_pose();
+      if (status->text() == QStringLiteral("仿真停止已设置") &&
+          pose && std::abs(pose->vx) < 0.001 && std::abs(pose->wz) < 0.001) {
+        stopped = *pose;
+        return true;
+      }
+      return false;
     }));
-    const auto stopped = poses_.value("robot_1");
+    QVERIFY(stopped.has_value());
     QStringList reservations;
     for (int i = 0; i < traffic_.owner_ids.size(); ++i) {
       if (traffic_.owner_ids[i] == QStringLiteral("robot_1")) reservations.append(traffic_.resource_ids.value(i));
     }
     QVERIFY(!reservations.isEmpty());
     QTest::qWait(1200);
-    const auto after = poses_.value("robot_1");
-    QVERIFY(after.stamp > stopped.stamp);
-    QVERIFY(std::hypot(after.x - stopped.x, after.y - stopped.y) < 0.001);
+    const auto after = robot_pose();
+    QVERIFY(after.has_value());
+    QVERIFY(after->stamp > stopped->stamp);
+    QVERIFY(std::hypot(after->x - stopped->x, after->y - stopped->y) < 0.001);
     for (const auto& resource : reservations) QCOMPARE(owner(resource), QStringLiteral("robot_1"));
     confirm();
     QVERIFY(trigger("releaseFleetSim"));
     QVERIFY(accepted(3));
-    QVERIFY(until([&] { return std::abs(poses_.value("robot_1").vx) > 0.1; }));
+    QVERIFY(until([&] {
+      const auto pose = robot_pose();
+      return pose && std::abs(pose->vx) > 0.1;
+    }));
     record("alarm_sim_stop", {{"task", task}, {"robot", "robot_1"}, {"held_resources", reservations.size()},
           {"stopped_ms", 1200}, {"resumed", true}});
   }
@@ -681,7 +692,6 @@ class ConsoleOpsAcceptance : public QObject {
   QVector<OperationResult> results_;
   OperatorSnapshotData snapshot_;
   TrafficStateData traffic_;
-  QHash<QString, PoseSample> poses_;
 };
 
 int main(int argc, char** argv) {

@@ -10,6 +10,7 @@ find_package(diagnostic_msgs REQUIRED)
 find_package(diagnostic_updater REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(robot_interfaces REQUIRED)
+find_package(robot_interfaces_navigation REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
@@ -25,8 +26,10 @@ install(TARGETS robot_utils
   EXPORT export_robot_utils)
 
 add_executable(system_monitor_node src/system_monitor_node.cpp)
+target_include_directories(system_monitor_node PRIVATE include)
 ament_target_dependencies(system_monitor_node
-  rclcpp diagnostic_msgs diagnostic_updater nav_msgs robot_interfaces sensor_msgs std_msgs)
+  rclcpp diagnostic_msgs diagnostic_updater nav_msgs robot_interfaces
+  robot_interfaces_navigation sensor_msgs std_msgs)
 
 add_executable(fault_supervisor_node src/fault_supervisor_node.cpp)
 ament_target_dependencies(fault_supervisor_node
@@ -38,6 +41,10 @@ install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(edge_telemetry_monitor_test test/edge_telemetry_monitor_test.cpp)
+  target_include_directories(edge_telemetry_monitor_test PRIVATE include)
+
   find_package(launch_testing_ament_cmake REQUIRED)
   # launch 测试各用独立的 ROS 域：colcon 并行跑多个包时，同名话题和 TF 会串（夜跑 #2、#3 的"漂移"）。
   # 不 find_package(ament_cmake_ros)：它会把 BUILD_SHARED_LIBS 打开，改变本包库的链接方式。

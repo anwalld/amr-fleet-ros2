@@ -896,6 +896,91 @@ TEST(TrafficLeaseRevisionTest, RestartMayReuseRevisionOneWithoutReleasingNewLock
   EXPECT_TRUE(new_revisions.empty());
 }
 
+TEST(TrafficLeaseRevisionTest, BendTailStillInsideConflictZoneDeniesRelease) {
+  const std::string resource = "route_edge:bend__exit";
+  const std::vector<std::string> resources{resource};
+  // 注入车尾仍在弯道内的核验结果，实际几何由独立 swept_envelope_test 覆盖。
+  bool footprint_cleared = false;
+  constexpr std::uint64_t epoch = 101;
+  RouteLockMap locks;
+  RouteLockRevisionMap revisions;
+  RouteWaitQueueMap queues;
+  RouteHoldMap holds{{"route_node:other", {"robot_3", 5}}};
+  std::uint64_t sequence = 1;
+  std::uint64_t next_revision = 0;
+  const auto first = PlanRouteSegmentRequest(
+      TimedRequest("robot_1", resources, 0, 1.0), locks, queues, &sequence, &holds, &revisions,
+      &next_revision);
+  ASSERT_TRUE(first.granted);
+  ASSERT_EQ(first.resource_revisions, (std::vector<std::uint64_t>{1}));
+  ASSERT_TRUE(PlanRouteSegmentRequest(
+      TimedRequest("robot_2", resources, 10, 2.0), locks, queues, &sequence).queued);
+  const RouteReleaseGate gate = [&](const auto& robot_id, const auto& candidates) {
+    EXPECT_EQ(robot_id, "robot_1");
+    EXPECT_EQ(candidates, resources);
+    return footprint_cleared ? RouteReleaseGateResult::kAllow : RouteReleaseGateResult::kDeny;
+  };
+  const auto release = [&]() {
+    return PlanRouteSegmentRelease("robot_1", resources, epoch, first.resource_revisions, epoch,
+                                   locks, queues, &revisions, &next_revision, {}, &holds, gate);
+  };
+
+  const auto denied = release();
+  EXPECT_TRUE(denied.release_gate_denied);
+  EXPECT_FALSE(denied.invalid_expected);
+  EXPECT_TRUE(denied.released_resource_ids.empty());
+  EXPECT_TRUE(denied.granted.empty());
+  EXPECT_EQ(locks, (RouteLockMap{{resource, "robot_1"}}));
+  EXPECT_EQ(revisions, (RouteLockRevisionMap{{resource, 1}}));
+  EXPECT_EQ(next_revision, 1U);
+  ASSERT_EQ(queues.size(), 1U);
+  ASSERT_EQ(queues.at(resource).size(), 1U);
+  EXPECT_EQ(queues.at(resource).front().robot_id, "robot_2");
+  ASSERT_EQ(holds.size(), 1U);
+  EXPECT_EQ(holds.at("route_node:other").robot_id, "robot_3");
+  EXPECT_EQ(holds.at("route_node:other").priority, 5);
+
+  footprint_cleared = true;
+  const auto released = release();
+  EXPECT_FALSE(released.release_gate_denied);
+  EXPECT_EQ(released.released_resource_ids, resources);
+  ASSERT_EQ(released.granted.size(), 1U);
+  EXPECT_EQ(released.granted.front().robot_id, "robot_2");
+  EXPECT_EQ(released.granted.front().service_epoch, epoch);
+  EXPECT_EQ(released.granted.front().resource_revisions, (std::vector<std::uint64_t>{2}));
+  EXPECT_EQ(locks.at(resource), "robot_2");
+  EXPECT_EQ(revisions.at(resource), 2U);
+  EXPECT_TRUE(queues.empty());
+}
+
+TEST(TrafficLeaseRevisionTest, ReleaseGateReceivesOnlyMatchingCandidatesBeforeAnyErasure) {
+  RouteLockMap locks{{"edge", "robot_1"}, {"node", "robot_1"}, {"stale", "robot_1"},
+                     {"foreign", "robot_2"}};
+  RouteLockRevisionMap revisions{{"edge", 2}, {"node", 3}, {"stale", 4}, {"foreign", 5}};
+  const auto original_locks = locks;
+  const auto original_revisions = revisions;
+  RouteWaitQueueMap queues;
+  std::uint64_t next_revision = 5;
+  const RouteReleaseGate gate = [&](const auto& robot_id, const auto& candidates) {
+    EXPECT_EQ(robot_id, "robot_1");
+    EXPECT_EQ(candidates, (std::vector<std::string>{"edge", "node"}));
+    EXPECT_EQ(locks, original_locks);
+    EXPECT_EQ(revisions, original_revisions);
+    return RouteReleaseGateResult::kDeny;
+  };
+
+  const auto denied = PlanRouteSegmentRelease(
+      "robot_1", {"edge", "stale", "node", "foreign", "edge"}, 101, {2, 1, 3, 5, 2}, 101,
+      locks, queues, &revisions, &next_revision, {}, nullptr, gate);
+  EXPECT_TRUE(denied.release_gate_denied);
+  EXPECT_FALSE(denied.invalid_expected);
+  EXPECT_TRUE(denied.released_resource_ids.empty());
+  EXPECT_TRUE(denied.granted.empty());
+  EXPECT_EQ(locks, original_locks);
+  EXPECT_EQ(revisions, original_revisions);
+  EXPECT_EQ(next_revision, 5U);
+}
+
 TEST(RouteStarvationTest, Release_SkipsFrozenWaiterAndGrantsNextEligible) {
   RouteLockMap locks{{"route_node:b", "robot_1"}};
   RouteWaitQueueMap queues;
@@ -982,6 +1067,94 @@ TEST(TrafficLeaseRevisionTest, GuardedReleaseHonorsFrozenWaitersAndVersionsNewGr
   EXPECT_EQ(revisions.at(resource), 2U);
   EXPECT_TRUE(FindRouteWaiter("robot_2", queues).has_value());
   EXPECT_TRUE(holds.empty());
+}
+
+TEST(TrafficLeaseRevisionTest, SweptEnvelopeGateDeniesBendTailOverhangAndStalePoseThenAllowsClear) {
+  const std::string resource = "route_edge:bend__exit";
+  const std::vector<std::string> resources{resource};
+  constexpr std::uint64_t epoch = 205;
+  RouteLockMap locks;
+  RouteLockRevisionMap revisions;
+  RouteWaitQueueMap queues;
+  std::uint64_t sequence = 1;
+  std::uint64_t next_revision = 0;
+
+  const auto first = PlanRouteSegmentRequest(
+      TimedRequest("robot_1", resources, 0, 1.0), locks, queues, &sequence, nullptr, &revisions,
+      &next_revision);
+  ASSERT_TRUE(first.granted);
+  ASSERT_TRUE(
+      PlanRouteSegmentRequest(TimedRequest("robot_2", resources, 10, 2.0), locks, queues, &sequence)
+          .queued);
+
+  // 弯道冲突多边形 [0, 2] x [0, 2]。
+  const ConflictPolygonMap conflict_zones{{
+      resource,
+      ConflictPolygon{{0.0, 0.0}, {2.0, 0.0}, {2.0, 2.0}, {0.0, 2.0}},
+  }};
+
+  // 车辆中心已越过 x=2.0 出口（在 x=2.2），但车尾后悬+外摆仍伸入 x=1.85 处与弯道相交。
+  RobotEnvelopeSample current_sample;
+  current_sample.footprint = InflatedFootprint{{
+      {1.85, 0.4}, {2.65, 0.4}, {2.65, 1.2}, {1.85, 1.2},
+  }};
+  current_sample.stamp_s = 10.0;
+  current_sample.clock_valid = true;
+
+  auto provider = [&](const std::string& robot_id) -> std::optional<RobotEnvelopeSample> {
+    if (robot_id != "robot_1") return std::nullopt;
+    return current_sample;
+  };
+
+  // 1) 弯道车尾未出界 -> 拒绝释放，保留 robot_1 锁，不授予 robot_2。
+  {
+    const auto gate = MakeSweptEnvelopeReleaseGate(conflict_zones, provider, 10.1, 0.5);
+    const auto denied = PlanRouteSegmentRelease(
+        "robot_1", resources, epoch, first.resource_revisions, epoch, locks, queues, &revisions,
+        &next_revision, {}, nullptr, gate);
+    EXPECT_TRUE(denied.release_gate_denied);
+    EXPECT_TRUE(denied.released_resource_ids.empty());
+    EXPECT_TRUE(denied.granted.empty());
+    EXPECT_EQ(locks.at(resource), "robot_1");
+  }
+
+  // 2) 车体完全脱离 [2.15, 2.95] x [0.4, 1.2]，但位姿过期（age=1.0 > 0.5）-> 仍拒绝释放。
+  current_sample.footprint = InflatedFootprint{{
+      {2.15, 0.4}, {2.95, 0.4}, {2.95, 1.2}, {2.15, 1.2},
+  }};
+  {
+    const auto gate = MakeSweptEnvelopeReleaseGate(conflict_zones, provider, 11.0, 0.5);
+    const auto stale = PlanRouteSegmentRelease(
+        "robot_1", resources, epoch, first.resource_revisions, epoch, locks, queues, &revisions,
+        &next_revision, {}, nullptr, gate);
+    EXPECT_TRUE(stale.release_gate_denied);
+    EXPECT_EQ(locks.at(resource), "robot_1");
+  }
+
+  // 3) 时钟域无效 -> 拒绝释放。
+  current_sample.clock_valid = false;
+  {
+    const auto gate = MakeSweptEnvelopeReleaseGate(conflict_zones, provider, 10.1, 0.5);
+    const auto invalid_clk = PlanRouteSegmentRelease(
+        "robot_1", resources, epoch, first.resource_revisions, epoch, locks, queues, &revisions,
+        &next_revision, {}, nullptr, gate);
+    EXPECT_TRUE(invalid_clk.release_gate_denied);
+    EXPECT_EQ(locks.at(resource), "robot_1");
+  }
+
+  // 4) 新鲜位姿 + 完全脱离 -> 释放成功并授予排队对向车 robot_2。
+  current_sample.clock_valid = true;
+  {
+    const auto gate = MakeSweptEnvelopeReleaseGate(conflict_zones, provider, 10.2, 0.5);
+    const auto allowed = PlanRouteSegmentRelease(
+        "robot_1", resources, epoch, first.resource_revisions, epoch, locks, queues, &revisions,
+        &next_revision, {}, nullptr, gate);
+    EXPECT_FALSE(allowed.release_gate_denied);
+    EXPECT_EQ(allowed.released_resource_ids, resources);
+    ASSERT_EQ(allowed.granted.size(), 1U);
+    EXPECT_EQ(allowed.granted.front().robot_id, "robot_2");
+    EXPECT_EQ(locks.at(resource), "robot_2");
+  }
 }
 
 }  // namespace robot_tasks

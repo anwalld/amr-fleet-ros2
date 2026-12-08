@@ -1,0 +1,52 @@
+defect	round	outcome	evidence	introduced_defect
+4.1-action-lifecycle	1	fixed	Dagu action41-20261205 3/3；独立审计 PASS；本机复编译后三个定向场景通过；见 verification.md。	
+3.1-traffic-snapshot	1	fixed	Dagu traffic31-20261205；本机 4/4；独立审计 PASS，见 verification.md。	
+3.3-sat-coordinate-range	1	persists	独立审计 REWORK：巨大有限输入可返回可清空，数值安全域及压力用例未闭环；见 verification.md。	
+3.3-sat-coordinate-range	2	fixed	Dagu 返工独立审计 PASS；Mac 6/6；仅纯层，3.3 整项不勾。	
+7.1-console-test-observers	1	persists	独立审计确认停车基线使用二次读与 QTRY_COMPARE 混用；原 ROS 测试未运行。	
+8.2-local-atomic-publication	1	fixed	Dagu 收集与独立审计 PASS，Mac 6/6；仅提交内核，8.2 整项不勾。见 verification.md。	
+4.2-async-mission-bt	1	fixed	真实 Jazzy BT.CPP 4.11.0 定向编译运行通过，独立审计 PASS；见 verification.md。	
+7.1-quaternion-fixture	1	persists	真实 Jazzy 专项姿态断言失败；夹具 z=1 未显式清 w，见 console-ctest.log。	
+7.1-console-test-observers	2	fixed	真实 Jazzy 台专项连续 3/3，Ops 二进制编译通过，独立审计 PASS；活仿真待验。	
+7.1-quaternion-fixture	2	fixed	夹具仅补 w=0；真实 Jazzy 专项连续 3/3，独立审计 PASS。	
+3.2a-controlled-parent-contract	1	persists	阶段 A 实测通过，独立审计要求明确受控目录项不被替换的前提。	
+3.2a-controlled-parent-contract	2	fixed	仅返工工具帮助；独立复核 PASS，文件系统和五处 EIO 实测通过，3.2 整项不勾。	
+3.2b-runtime-update	1	fixed	Mac Dagu 3/3；主控重编五组回归、CLI 和四处 EIO 通过；独立审计 PASS。仅存储层，见 verification.md。	
+3.2c-traffic-service-persistence	1	fixed	隔离 Jazzy 编译 mission_runner_node 与六测试目标，CTest 6/6（traffic_clear_service_test 8/8）全过，独立只读审计 PASS；R3 未解 3.2 不勾，见 verification.md。	
+3.2-v3-manual-clear	1	fixed	离线 Jazzy 容器 CTest 6/6（traffic_clear_service_test 9/9），静态门禁全绿，独立只读审计 PASS；3.2 已勾选。	
+3.3-sat-release-gate	1	fixed	MakeSweptEnvelopeReleaseGate 接入 traffic_reservation，离线 Jazzy CTest 58/58 + 6/6，独立只读审计 PASS；3.3 已勾选。	
+3.4-backoff-prealloc	1	persists	独立审计 REWORK：active_deadlocks_ 占坑阻止重试、next_revision 溢出前序写入、清场未剪裁 active_backoff_reservations、车端 ReleaseAllExceptCurrent 下标及 ApplyYield 改写顺序。	
+3.4-backoff-prealloc	2	fixed	5 处审计问题全部整改，离线 Jazzy CTest 3/3（58+10+40）+ fleet_robot_agent_node 编译通过，二轮独立审计 PASS；3.4 已勾选。	
+5.1-5.2-cmd-vel-epoch-latch	1	fixed	离线 Jazzy cmd_vel_safety_test 12/12 + tracking_math_test 5/5 全过，独立只读审计 PASS；5.1/5.2 已勾选。	
+6.1-6.2-edge-telemetry	1	fixed	320B ABI 字节一致，edge_telemetry_monitor_test 4/4 全过（-Werror），独立只读审计 PASS；6.1/6.2 已勾选。	
+4.3-3.5-mission-tasks-full	1	fixed	离线 Jazzy robot_tasks 全量构建与 CTest 50/50 全过（0 失败 0 跳过），独立只读审计 PASS；4.3/3.5 已勾选。	
+8.1-nightly-lock-compat	1	persists	独立审计 REWORK：check_motion_epoch_and_health_latch.sh 未按 ROBOT_NIGHTLY_LOCK_HELD=1 + ROBOT_NIGHTLY_LOCK_OWNER 验真放行，正式夜跑会误退出 75。	
+8.1-nightly-lock-compat	2	fixed	已对齐 run_acceptance_baseline.sh 双判据夜跑锁门禁，5 项 lint + bash -n 全绿，二轮独立审计 PASS；8.1/8.2 已勾选。	
+nightly-stage3-health-latch-qos	1	persists	修复 /system_health/speed_cap 探针 QoS 为 RELIABLE+TRANSIENT_LOCAL 且 VM 实跑通过；独立审计指出缺少过期锁存保持、过时代次拦零与 mission_runner 停接新单断言。	
+nightly-stage3-health-latch-qos	2	fixed	补齐 4 阶段实测断言并在 VM 实跑 PASS（motion epoch and health latch check passed），二轮独立只读审计 PASS。	
+nightly-stage5-rolling-backoff-pause	1	fixed	traffic_service 引入 deferred_backoff_since_s_ 临时占道防误冻结窗口并补充单测；VM overlay robot_tasks 541/541（含新单测 11/11）、4/6 车 rolling 15m 均 0 违规 0 停摆 0 暂停（33/31 单），独立只读审计 PASS。	
+nightly-r3-legacy-submit-literal	1	fixed	check_motion_epoch_and_health_latch.sh 阶段 4 改用 /v2/submit_fleet_station_task；VM 实跑 ops:legacy_usage（15s）与 safety:motion_epoch_health_latch（10s）均 PASS，独立审计 PASS。	
+nightly-r3-console-ops-daemon	1	persists	run_console_ops.sh 切域清理预热 ros2cli.daemon，robot_wait.sh 增加 --no-daemon 兜底；首轮审计指出 grep -Fq 存在前缀命名空间子串误匹配与 SIGPIPE 风险。	
+nightly-r3-console-ops-daemon	2	fixed	robot_wait.sh 改为 awk $1 == name 整名匹配；VM 全量 run_console_ops.sh 10/10 PASS（m4_ops_evidence.py verified=10, issues=[]），二轮独立审计 PASS。	
+nightly-r3-workflow-shapes-cli-drop	1	persists	check_scenario_workflow_shapes.sh 改为单常驻 rclpy 节点；首轮审计指出重试超时静默放行、步数漏检与 try/finally 作用域缺陷。	
+nightly-r3-workflow-shapes-cli-drop	2	persists	二轮补齐 expected_steps 与 try/finally；二轮审计指出 station_sequence 多 leg 展开使 GetWorkflowStatus.queued_steps >= expected_steps。	
+nightly-r3-workflow-shapes-cli-drop	3	fixed	对账分支改为 queued_steps/total_steps >= expected_steps 且逐步骤正则核验 step_1..step_k(|_leg_)；VM 实跑 business:scenario_workflow_shapes PASS（172s）。	
+review-p1-1-motion-epoch-sync	1	fixed	新增 MotionEpochSyncClient 并由 navigate_sequence_server_node 唯一权威激活/封控，VM 实跑 check_motion_epoch_and_health_latch.sh 含真实 pure_pursuit 跨节点启停/暂停/恢复/取消 PASS。	
+review-p1-2-nav2-child-lifecycle	1	fixed	RunNav2Attempt 与 RunWaypointFollowerSequence 双入口接入 ActionLifecycleManager 槽与受控停等，VM 实跑 check_navigate_sequence_cancel.sh 与 NavigateToPose/FollowWaypoints 拒绝取消+迟到受理活测全部 PASS。	
+review-p1-3-traffic-sat-release-gate	1	fixed	TrafficService::ReleaseRouteSegment 同事务合并 MakeSweptEnvelopeReleaseGate，VM 实测 traffic_clear_service_test 12/12 PASS（覆盖车尾未出界、位姿过期、完全清出补授）。	
+review-p1-4-health-ttl-fail-closed	1	fixed	cmd_vel_safety.hpp 与 mission_runner_node.hpp 在健康态 TTL 过期时强制 fail-closed，VM 单测 cmd_vel_safety_test 13/13 与活测双消费者断流+5 窗恢复 PASS。	
+review-p1-5-monitor-generation-strict	1	fixed	LoadAndIncrementMonitorGenerationStrict 使用 flock+原子换名+fail-closed，修复测试 include 位置后 VM edge_telemetry_monitor_test 4/4（含 8 线程并发）PASS。	
+review-p1-6-parallel-domain-lease	1	fixed	DomainIdAllocator 改为跨进程 fcntl.flock 文件租约，Mac unittest test_cluster_sim_batch.py 12/12 OK。	
+review-p2-7-summary-identity-check	1	fixed	validate_summary_file 严格核对 job_id/attempt_id/exit_code==0，拒绝不匹配产物且不创建 COMMITTED，Mac unittest 12/12 OK。	
+review-p1-1-motion-epoch-sync	2	persists	复审 P1-01/P1-02：真实 launch 缺完整带代次通道，且接管/急停解除未触发权威换代。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p1-2-nav2-child-lifecycle	2	regression	原先的子目标受控停等和新目标拒收已接入；复审 P1-03：旧代取消失败回执仍可封控新代。 见 hardening-edge-linkage-code-review-2026-12-08.md。	review-stale-action-cancel-reply-seals-next-epoch
+review-p1-3-traffic-sat-release-gate	2	persists	复审 P1-04：服务门禁已接入，但生产未供给冲突区与车辆足迹位姿。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p1-4-health-ttl-fail-closed	2	persists	复审 P1-05：Mac C++ 探针确认新包先到会覆盖旧 TTL 并跳过恢复锁存。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p1-5-monitor-generation-strict	2	fixed	复审确认严格持久化失败禁止发布重复代次；VM 重启和并发用例证据沿用 verification.md。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p1-6-parallel-domain-lease	2	persists	复审 P1-06：正常并发租约回归通过；Mac 探针复现超时后子进程仍活且同域可再取得。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p2-7-summary-identity-check	2	fixed	复审确认本地摘要身份与退出码一致性门禁，Mac 批处理测试 12/12。 见 hardening-edge-linkage-code-review-2026-12-08.md。	
+review-p1-1-motion-epoch-sync	3	fixed	P1-01/P1-02 已修：cmd_vel_stack.launch.py 与 tracking.launch.py 接通带代次通道，navigate_sequence_server_node 订阅 /emergency_stop/state 与 /cmd_vel_mux/manual_takeover 并在解除后递增换代；VM 实跑 use_twist_mux=true + 急停/接管释放换代恢复(1->3->5) PASS，check_motion_epoch_and_health_latch.sh PASS。	
+review-stale-action-cancel-reply-seals-next-epoch	1	fixed	P1-03 已修：ActionLifecycleManager::OnCancelReply 返回 bool，仅仍在待结算态的 token 失败回执才触发 Seal(true)；VM action_lifecycle_manager_test 4/4（含 stale_cancel_reply_after_terminal）与 check_navigate_sequence_cancel.sh PASS。	
+review-p1-3-traffic-sat-release-gate	3	fixed	P1-04 已修：TrafficService 支持按 station_file 自动装载冲突区多边形（traffic_swept_envelope_enabled），mission_runner_node /amcl_pose 实时供给车体包络样本；VM traffic_clear_service_test 13/13 PASS。	
+review-p1-4-health-ttl-fail-closed	3	fixed	P1-05 已修：cmd_vel_safety.hpp 与 mission_runner_node.hpp 接收新包前先结算旧包 TTL 过期；VM cmd_vel_safety_test 14/14（含 FreshPacketAfterUnnoticedTtlGapStillLatchesAndRequiresFiveRecoveryWindows）与 check_motion_epoch_and_health_latch.sh PASS。	
+review-p1-6-parallel-domain-lease	3	fixed	P1-06 已修：run_acceptance_baseline.sh 通过 ROBOT_CHILD_PGIDS_FILE 登记并回收全部 setsid 子进程组，cluster_sim_batch.py _reap_process_tree 确认全部 PGID 退出后再释放域租约；Mac unittest test_cluster_sim_batch.py 14/14 OK。	

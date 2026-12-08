@@ -1467,11 +1467,26 @@ class FleetTaskAgent final : public rclcpp::Node {
     WaitGrant();
   }
 
-  // 释放本车持有（授予应答给过）的资源中除当前路口外的全部。
+  // 释放本车持有（授予应答给过）的资源中除当前路口外的全部；
+  // 退避执行期间不得释放尚未驶过的后程资源与避让终点（注意调用时在 ++path_index_ 之前，
+  // path_[path_index_] 即当前已到达站点，因此后程从 path_index_ + 1 起算）。
   void ReleaseAllExceptCurrent() {
+    std::set<std::string> protected_future;
+    if (!backoff_station_.empty()) {
+      protected_future.insert("route_node:" + backoff_station_);
+      for (std::size_t i = path_index_ + 1U; i < path_.size(); ++i) {
+        protected_future.insert("route_node:" + path_[i]);
+        const std::string& a = path_[i - 1U];
+        const std::string& b = path_[i];
+        const std::string edge_id =
+            (a <= b) ? ("route_edge:" + a + "__" + b) : ("route_edge:" + b + "__" + a);
+        protected_future.insert(edge_id);
+      }
+    }
     std::vector<std::string> ids;
     for (const auto& id : lease_tracker_.held()) {
-      if (ParseNodeResource(id) != std::optional<std::string>(current_station_)) {
+      if (ParseNodeResource(id) != std::optional<std::string>(current_station_) &&
+          protected_future.count(id) == 0U) {
         ids.push_back(id);
       }
     }
@@ -1525,9 +1540,9 @@ class FleetTaskAgent final : public rclcpp::Node {
   }
 
   void ApplyYield(const robot_interfaces_mission::msg::TrafficYield& msg) {
-    backoff_station_ =
-        robot_simulation::BackoffStationAfterYield(msg.action, msg.station_path, backoff_station_);
     if (msg.action == "reroute") {
+      backoff_station_ =
+          robot_simulation::BackoffStationAfterYield(msg.action, msg.station_path, backoff_station_);
       for (const auto& id : msg.avoid_resource_ids) {
         if (const auto edge = ParseEdgeResource(id)) {
           avoid_edges_.insert(*edge);
@@ -1541,12 +1556,21 @@ class FleetTaskAgent final : public rclcpp::Node {
                   ? msg.station_path
                   : ShortestPath(current_station_, goal_station_);
     } else if (msg.action == "backoff") {
-      if (msg.station_path.empty()) {
+      // 3.4：先校验路径有效性再改写退避目标；不适用时保留原状态原地停等，严禁自行重规划或污染进行中的退避。
+      if (!ValidPath(msg.station_path)) {
+        RCLCPP_WARN(
+            get_logger(),
+            "%s: backoff path is not applicable from %s; holding without self-replanning",
+            robot_id_.c_str(), current_station_.c_str());
+        if (phase_ == Phase::kRoute) {
+          paused_ = true;
+        }
         return;
       }
+      backoff_station_ =
+          robot_simulation::BackoffStationAfterYield(msg.action, msg.station_path, backoff_station_);
       backoff_hold_s_ = msg.hold_s;
-      path_ = ValidPath(msg.station_path) ? msg.station_path
-                                          : ShortestPath(current_station_, backoff_station_);
+      path_ = msg.station_path;
     } else {
       return;
     }

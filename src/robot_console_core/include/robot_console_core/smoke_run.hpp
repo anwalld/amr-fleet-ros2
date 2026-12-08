@@ -5,12 +5,11 @@
 #include <QString>
 #include <QTimer>
 
+#include "robot_console_core/data_source.hpp"
 #include "robot_console_core/smoke_metrics.hpp"
-#include "robot_console_core/types.hpp"
 
 namespace robot_console {
 
-class DataSource;
 class MapView;
 
 class SmokeRun : public QObject {
@@ -37,6 +36,7 @@ class SmokeRun : public QObject {
   double wait_seconds_;
   QString out_path_;
   SmokeMetrics metrics_;
+  std::shared_ptr<const FleetPoseMap> begin_poses_;
   MonotonicMsFn clock_ = defaultMonotonicMs();
   qint64 begin_ms_ = 0;
   bool have_graph_ = false;

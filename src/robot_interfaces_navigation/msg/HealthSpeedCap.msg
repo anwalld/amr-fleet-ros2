@@ -1,0 +1,12 @@
+uint64 monitor_generation
+string monitor_instance_id
+uint64 msg_seq
+int64 valid_until_mono_ns
+float64 max_linear_mps
+float64 max_angular_radps
+bool stop_new_dispatch
+bool telemetry_stale
+bool healthy
+int64 runq_sample_mono_ns
+int64 net_sample_mono_ns
+string reason

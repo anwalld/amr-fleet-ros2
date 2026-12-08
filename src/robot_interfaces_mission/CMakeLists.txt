@@ -41,6 +41,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ClearTrafficReservation.srv"
   "srv/PreviewTrafficReservationClear.srv"
   "srv/ClearTrafficReservationIfMatches.srv"
+  "srv/PreviewTrafficReservationClearV3.srv"
+  "srv/ClearTrafficReservationIfMatchesV3.srv"
   "srv/RequestRouteSegment.srv"
   "srv/ReleaseRouteSegment.srv"
   "msg/TrafficGrant.msg"

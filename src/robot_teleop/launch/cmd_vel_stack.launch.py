@@ -3,6 +3,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -14,6 +15,9 @@ def generate_launch_description():
     dynamic_angular_limit_radps = LaunchConfiguration("dynamic_angular_limit_radps")
     twist_mux_config = LaunchConfiguration("twist_mux_config")
     mux_output_topic = LaunchConfiguration("mux_output_topic")
+    stamped_input_topic = LaunchConfiguration("stamped_input_topic")
+    allow_untagged_twist = LaunchConfiguration("allow_untagged_twist")
+    active_motion_epoch = LaunchConfiguration("active_motion_epoch")
 
     default_twist_mux_config = PathJoinSubstitution(
         [FindPackageShare("robot_teleop"), "config", "twist_mux.yaml"]
@@ -28,6 +32,9 @@ def generate_launch_description():
             DeclareLaunchArgument("dynamic_angular_limit_radps", default_value="0.6"),
             DeclareLaunchArgument("twist_mux_config", default_value=default_twist_mux_config),
             DeclareLaunchArgument("mux_output_topic", default_value="/muxed_cmd_vel"),
+            DeclareLaunchArgument("stamped_input_topic", default_value="/cmd_vel_stamped"),
+            DeclareLaunchArgument("allow_untagged_twist", default_value="true"),
+            DeclareLaunchArgument("active_motion_epoch", default_value="0"),
             Node(
                 package="twist_mux",
                 executable="twist_mux",
@@ -43,6 +50,13 @@ def generate_launch_description():
                 parameters=[
                     {
                         "input_topic": mux_output_topic,
+                        "stamped_input_topic": stamped_input_topic,
+                        "allow_untagged_twist": ParameterValue(
+                            allow_untagged_twist, value_type=bool
+                        ),
+                        "active_motion_epoch": ParameterValue(
+                            active_motion_epoch, value_type=int
+                        ),
                         "default_source": default_source,
                         "watchdog_timeout_ms": watchdog_timeout_ms,
                         "dynamic_angular_limit_radps": dynamic_angular_limit_radps,

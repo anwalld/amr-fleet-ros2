@@ -6,7 +6,25 @@ wait_service_type() {
   local timeout_sec="${3:-10}"
   local err_file="${4:-/tmp/robot_wait_service.err}"
   local deadline=$((SECONDS + timeout_sec))
-  while ! ros2 service type "${service_name}" 2>"${err_file}" | rg "${expected_type}"; do
+  local attempts=0
+  while ! timeout 5 ros2 service type "${service_name}" 2>"${err_file}" | rg "${expected_type}"; do
+    attempts=$((attempts + 1))
+    if (( attempts % 2 == 0 )); then
+      if timeout 6 ros2 service list --no-daemon -t --spin-time 2 2>>"${err_file}" |
+          awk -v name="${service_name}" -v t="${expected_type}" '
+            $1 == name {
+              types = substr($0, index($0, "["))
+              if (index(types, "[" t "]") || index(types, "[" t ",") ||
+                  index(types, " " t "]") || index(types, " " t ",")) {
+                found = 1
+              }
+            }
+            END { exit !found }
+          '; then
+        echo "${expected_type}"
+        return 0
+      fi
+    fi
     if (( SECONDS >= deadline )); then
       echo "${service_name} service did not become available as ${expected_type}" >&2
       return 1
@@ -236,7 +254,25 @@ wait_topic_type() {
   local timeout_sec="${3:-10}"
   local err_file="${4:-/tmp/robot_wait_topic.err}"
   local deadline=$((SECONDS + timeout_sec))
-  while ! ros2 topic type "${topic_name}" 2>"${err_file}" | rg "${expected_type}"; do
+  local attempts=0
+  while ! timeout 5 ros2 topic type "${topic_name}" 2>"${err_file}" | rg "${expected_type}"; do
+    attempts=$((attempts + 1))
+    if (( attempts % 2 == 0 )); then
+      if timeout 6 ros2 topic list --no-daemon -t --spin-time 2 2>>"${err_file}" |
+          awk -v name="${topic_name}" -v t="${expected_type}" '
+            $1 == name {
+              types = substr($0, index($0, "["))
+              if (index(types, "[" t "]") || index(types, "[" t ",") ||
+                  index(types, " " t "]") || index(types, " " t ",")) {
+                found = 1
+              }
+            }
+            END { exit !found }
+          '; then
+        echo "${expected_type}"
+        return 0
+      fi
+    fi
     if (( SECONDS >= deadline )); then
       echo "${topic_name} topic did not become available as ${expected_type}" >&2
       return 1

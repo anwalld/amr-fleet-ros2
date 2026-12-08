@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <random>
 #include <sstream>
@@ -513,10 +514,11 @@ RouteSegmentDecision PlanRouteSegmentRequest(
 RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     const std::string& robot_id, const std::vector<std::string>& resource_ids,
     RouteLockMap& route_locks, RouteWaitQueueMap& wait_queues,
-    const RouteWaitGrantOptions& grant_options, RouteHoldMap* holds) {
+    const RouteWaitGrantOptions& grant_options, RouteHoldMap* holds,
+    const RouteReleaseGate& release_gate) {
   return PlanRouteSegmentRelease(
       robot_id, resource_ids, 0U, {}, 0U, route_locks, wait_queues, nullptr, nullptr,
-      grant_options, holds);
+      grant_options, holds, release_gate);
 }
 
 RouteSegmentReleaseDecision PlanRouteSegmentRelease(
@@ -526,7 +528,7 @@ RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     const std::uint64_t current_service_epoch, RouteLockMap& route_locks,
     RouteWaitQueueMap& wait_queues, RouteLockRevisionMap* route_lock_revisions,
     std::uint64_t* next_revision, const RouteWaitGrantOptions& grant_options,
-    RouteHoldMap* holds) {
+    RouteHoldMap* holds, const RouteReleaseGate& release_gate) {
   RouteSegmentReleaseDecision decision;
   const bool has_epoch = expected_service_epoch != 0U;
   const bool has_revisions = !expected_revisions.empty();
@@ -548,34 +550,44 @@ RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     return decision;
   }
 
-  std::vector<std::string> candidates = resource_ids;
-  if (candidates.empty() && !guarded) {
-    candidates = RouteResourcesOwnedBy(robot_id, route_locks);
-  }
-  for (std::size_t i = 0; i < candidates.size(); ++i) {
-    const auto& resource_id = candidates[i];
+  const auto requested = resource_ids.empty() ? RouteResourcesOwnedBy(robot_id, route_locks)
+                                               : resource_ids;
+  std::vector<std::string> candidates;
+  std::unordered_set<std::string> seen;
+  for (std::size_t i = 0; i < requested.size(); ++i) {
+    const auto& resource_id = requested[i];
     const auto lock = route_locks.find(resource_id);
     if (lock == route_locks.end() || lock->second != robot_id) {
       continue;
     }
-    if (!expected_revisions.empty()) {
-      const auto rev_it = route_lock_revisions != nullptr
-                                ? route_lock_revisions->find(resource_id)
-                                : std::unordered_map<std::string, std::uint64_t>::const_iterator{};
-      const std::uint64_t actual_rev =
-          (route_lock_revisions != nullptr && rev_it != route_lock_revisions->end())
-              ? rev_it->second
-              : 0U;
-      if (actual_rev != expected_revisions[i]) {
+    if (guarded) {
+      if (route_lock_revisions == nullptr) {
+        continue;
+      }
+      const auto revision = route_lock_revisions->find(resource_id);
+      if (revision == route_lock_revisions->end() || revision->second != expected_revisions[i]) {
         continue;
       }
     }
-    route_locks.erase(lock);
+    if (seen.insert(resource_id).second) {
+      candidates.push_back(resource_id);
+    }
+  }
+
+  if (!candidates.empty() && release_gate &&
+      release_gate(robot_id, candidates) != RouteReleaseGateResult::kAllow) {
+    decision.release_gate_denied = true;
+    decision.message = "release gate denied for " + robot_id;
+    return decision;
+  }
+
+  for (const auto& resource_id : candidates) {
+    route_locks.erase(resource_id);
     if (route_lock_revisions != nullptr) {
       route_lock_revisions->erase(resource_id);
     }
-    decision.released_resource_ids.push_back(resource_id);
   }
+  decision.released_resource_ids = std::move(candidates);
 
   if (!decision.released_resource_ids.empty()) {
     decision.granted = PlanRouteWaitGrants(
@@ -587,6 +599,47 @@ RouteSegmentReleaseDecision PlanRouteSegmentRelease(
                      " resource(s) of " + robot_id + ", granted " +
                      std::to_string(decision.granted.size()) + " waiter(s)";
   return decision;
+}
+
+RouteReleaseGate MakeSweptEnvelopeReleaseGate(
+    const ConflictPolygonMap& conflict_polygons, RobotEnvelopeProvider envelope_provider,
+    const double now_s, const double max_pose_age_s) {
+  return [conflict_polygons, envelope_provider = std::move(envelope_provider), now_s,
+          max_pose_age_s](const std::string& robot_id,
+                          const std::vector<std::string>& candidates) -> RouteReleaseGateResult {
+    bool needs_check = false;
+    for (const auto& resource_id : candidates) {
+      if (conflict_polygons.count(resource_id) != 0U) {
+        needs_check = true;
+        break;
+      }
+    }
+    if (!needs_check) {
+      return RouteReleaseGateResult::kAllow;
+    }
+    if (!envelope_provider || !std::isfinite(now_s) || !std::isfinite(max_pose_age_s) ||
+        max_pose_age_s < 0.0) {
+      return RouteReleaseGateResult::kDeny;
+    }
+    const auto sample = envelope_provider(robot_id);
+    if (!sample.has_value() || !sample->clock_valid || !std::isfinite(sample->stamp_s)) {
+      return RouteReleaseGateResult::kDeny;
+    }
+    const double age_s = now_s - sample->stamp_s;
+    if (!std::isfinite(age_s) || age_s < 0.0 || age_s > max_pose_age_s) {
+      return RouteReleaseGateResult::kDeny;
+    }
+    for (const auto& resource_id : candidates) {
+      const auto it = conflict_polygons.find(resource_id);
+      if (it == conflict_polygons.end()) {
+        continue;
+      }
+      if (!IsFootprintClearedFromConflictZone(sample->footprint, it->second)) {
+        return RouteReleaseGateResult::kDeny;
+      }
+    }
+    return RouteReleaseGateResult::kAllow;
+  };
 }
 
 std::vector<RouteGrant> PlanRouteWaitGrants(

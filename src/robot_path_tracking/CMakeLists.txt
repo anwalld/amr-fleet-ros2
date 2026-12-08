@@ -10,6 +10,7 @@ find_package(nav_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(robot_interfaces REQUIRED)
+find_package(robot_interfaces_navigation REQUIRED)
 
 include_directories(include)
 
@@ -18,7 +19,8 @@ ament_target_dependencies(path_publisher_node rclcpp geometry_msgs nav_msgs)
 
 add_executable(pure_pursuit_controller_node src/pure_pursuit_controller_node.cpp)
 ament_target_dependencies(pure_pursuit_controller_node
-  rclcpp geometry_msgs nav_msgs tf2 tf2_geometry_msgs robot_interfaces)
+  rclcpp geometry_msgs nav_msgs tf2 tf2_geometry_msgs robot_interfaces
+  robot_interfaces_navigation)
 
 add_executable(stanley_controller_node src/stanley_controller_node.cpp)
 ament_target_dependencies(stanley_controller_node

@@ -5,6 +5,7 @@
 #include <QGraphicsScene>
 #include <QHash>
 #include <QPointF>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 #include <QVector>
@@ -19,6 +20,8 @@ class QGraphicsPolygonItem;
 class QGraphicsSimpleTextItem;
 
 namespace robot_console {
+
+class DataSource;
 
 class MapScene : public QGraphicsScene {
   Q_OBJECT
@@ -45,6 +48,7 @@ class MapScene : public QGraphicsScene {
 
   void setGraph(const StationGraph& graph);
   void setBaseMap(const BaseMapInfo& info);
+  void setPoseSource(DataSource* source);
   void setPose(const PoseSample& pose);           // 先记下，合并刷新时画
   void setTraffic(const TrafficStateData& traffic);
   void flushPending();                            // 33 ms 定时器调用；测试可直接调用
@@ -84,6 +88,8 @@ class MapScene : public QGraphicsScene {
   QHash<QString, QGraphicsEllipseItem*> stations_;
   QHash<QString, Edge> edges_;  // edgeKey -> Edge
   QHash<QString, QGraphicsPolygonItem*> robots_;
+  QPointer<DataSource> pose_source_;
+  QHash<QString, quint64> rendered_pose_counts_;
   QHash<QString, PoseSample> pending_poses_;
   QHash<QString, double> painted_stamps_;
   QVector<Wait> waits_;

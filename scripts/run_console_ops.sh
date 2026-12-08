@@ -17,17 +17,19 @@ source "${SCRIPT_DIR}/robot_wait.sh"
 
 STACK_PID=""
 cleanup() {
-  [[ -n "${STACK_PID}" ]] || return 0
-  kill -INT -- "-${STACK_PID}" 2>/dev/null || true
-  for _ in {1..15}; do
-    kill -0 -- "-${STACK_PID}" 2>/dev/null || break
+  if [[ -n "${STACK_PID}" ]]; then
+    kill -INT -- "-${STACK_PID}" 2>/dev/null || true
+    for _ in {1..15}; do
+      kill -0 -- "-${STACK_PID}" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -TERM -- "-${STACK_PID}" 2>/dev/null || true
     sleep 0.2
-  done
-  kill -TERM -- "-${STACK_PID}" 2>/dev/null || true
-  sleep 0.2
-  kill -KILL -- "-${STACK_PID}" 2>/dev/null || true
-  wait "${STACK_PID}" 2>/dev/null || true
-  STACK_PID=""
+    kill -KILL -- "-${STACK_PID}" 2>/dev/null || true
+    wait "${STACK_PID}" 2>/dev/null || true
+    STACK_PID=""
+  fi
+  pkill -KILL -f "[r]os2cli.daemon" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -75,6 +77,8 @@ while IFS=$'\t' read -r suite name binary stack budget timeout_s origin; do
   # 用例之间增加域 ID。整批范围保留在 DDS 有效区内。
   export ROS_DOMAIN_ID="${domain}"
   domain=$(( (domain + 1) % 230 ))
+  pkill -KILL -f "[r]os2cli.daemon" 2>/dev/null || true
+  ros2 daemon start >/dev/null 2>&1 < /dev/null || true
   directory="${OUT_DIR}/ops-evidence/${name}"
   mkdir -p "${directory}" || exit 1
   printf 'case\t%s\nkind\t%s\nros_domain_id\t%s\nrevision\t%s\n'     "${name}" "${stack}" "${ROS_DOMAIN_ID}" "${NIGHTLY_REV:-local}" > "${directory}/run.tsv"

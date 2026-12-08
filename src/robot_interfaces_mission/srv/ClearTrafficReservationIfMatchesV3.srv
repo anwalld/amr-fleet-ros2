@@ -1,0 +1,14 @@
+string resource_id
+uint64 expected_service_epoch
+string expected_owner_id
+string[] expected_resource_ids
+uint64[] expected_resource_revisions
+string[] expected_resume_robot_ids
+string operator_id
+string verification_reason
+---
+uint8 SUCCESS=0
+uint8 CONFLICT=1
+uint8 ERROR=2
+uint8 result
+string message

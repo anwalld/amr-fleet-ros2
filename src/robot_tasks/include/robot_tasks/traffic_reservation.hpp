@@ -1,12 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "robot_tasks/swept_envelope.hpp"
 
 namespace robot_tasks {
 
@@ -132,7 +135,29 @@ struct RouteSegmentReleaseDecision {
   std::vector<std::string> released_resource_ids;
   std::vector<RouteGrant> granted;
   std::string message;
+  bool release_gate_denied = false;
 };
+
+enum class RouteReleaseGateResult { kAllow, kDeny };
+
+// 有实际可释放的资源时调用一次。回调只读核验，拒绝时整组候选均保留。
+using RouteReleaseGate = std::function<RouteReleaseGateResult(
+    const std::string& robot_id, const std::vector<std::string>& candidate_resource_ids)>;
+
+struct RobotEnvelopeSample {
+  InflatedFootprint footprint{};
+  double stamp_s = 0.0;
+  bool clock_valid = false;
+};
+using ConflictPolygonMap = std::unordered_map<std::string, ConflictPolygon>;
+using RobotEnvelopeProvider = std::function<std::optional<RobotEnvelopeSample>(
+    const std::string& robot_id)>;
+
+// 构造可选的二维扫掠包络释放校验门控：对配置了冲突多边形的候选资源，
+// 核验车辆当前新鲜位姿下的膨胀足迹与冲突多边形经 SAT 证明严格无交集。
+RouteReleaseGate MakeSweptEnvelopeReleaseGate(
+    const ConflictPolygonMap& conflict_polygons, RobotEnvelopeProvider envelope_provider,
+    double now_s, double max_pose_age_s);
 
 std::string RouteLockId(const std::string& from, const std::string& to);
 std::string RouteNodeLockId(const std::string& station_id);
@@ -225,7 +250,8 @@ struct RouteWaitGrantOptions {
 RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     const std::string& robot_id, const std::vector<std::string>& resource_ids,
     RouteLockMap& route_locks, RouteWaitQueueMap& wait_queues,
-    const RouteWaitGrantOptions& grant_options = {}, RouteHoldMap* holds = nullptr);
+    const RouteWaitGrantOptions& grant_options = {}, RouteHoldMap* holds = nullptr,
+    const RouteReleaseGate& release_gate = {});
 
 RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     const std::string& robot_id, const std::vector<std::string>& resource_ids,
@@ -233,7 +259,8 @@ RouteSegmentReleaseDecision PlanRouteSegmentRelease(
     std::uint64_t current_service_epoch, RouteLockMap& route_locks,
     RouteWaitQueueMap& wait_queues, RouteLockRevisionMap* route_lock_revisions = nullptr,
     std::uint64_t* next_revision = nullptr,
-    const RouteWaitGrantOptions& grant_options = {}, RouteHoldMap* holds = nullptr);
+    const RouteWaitGrantOptions& grant_options = {}, RouteHoldMap* holds = nullptr,
+    const RouteReleaseGate& release_gate = {});
 
 // 给等在 candidate_resource_ids 上的车（为空 = 全部等待者）按优先级、到达顺序依次
 // 尝试授予，整组拿不齐的跳过。释放、解封、清除预约后以及定时兜底时调用。

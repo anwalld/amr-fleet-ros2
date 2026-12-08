@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -7,8 +9,10 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "robot_interfaces/msg/tracking_error.hpp"
+#include "robot_interfaces_navigation/msg/stamped_motion_command.hpp"
 #include "robot_path_tracking/tracking_math.hpp"
 #include "tf2/utils.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
@@ -20,11 +24,36 @@ class PurePursuitControllerNode final : public rclcpp::Node {
     target_speed_ = declare_parameter<double>("target_speed", 0.35);
     max_angular_speed_ = declare_parameter<double>("max_angular_speed", 1.2);
     goal_tolerance_ = std::max(0.0, declare_parameter<double>("goal_tolerance", 0.10));
+    publish_stamped_cmd_ = declare_parameter<bool>("publish_stamped_cmd", false);
+    motion_epoch_ = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, declare_parameter<std::int64_t>("motion_epoch", 0)));
+    source_id_ = declare_parameter<std::string>("source_id", "pure_pursuit");
+    param_cb_handle_ = add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& params) {
+          rcl_interfaces::msg::SetParametersResult res;
+          res.successful = true;
+          for (const auto& p : params) {
+            if (p.get_name() == "motion_epoch") {
+              const std::int64_t v = p.as_int();
+              if (v < 0) {
+                res.successful = false;
+                res.reason = "motion_epoch must be >= 0";
+                return res;
+              }
+              motion_epoch_ = static_cast<std::uint64_t>(v);
+            } else if (p.get_name() == "publish_stamped_cmd") {
+              publish_stamped_cmd_ = p.as_bool();
+            }
+          }
+          return res;
+        });
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         "/odom", 10, [this](nav_msgs::msg::Odometry::SharedPtr msg) { odom_ = msg; });
     path_sub_ = create_subscription<nav_msgs::msg::Path>(
         "/reference_path", 1, [this](nav_msgs::msg::Path::SharedPtr msg) { path_ = msg; });
     cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("/tracking_cmd_vel", 10);
+    stamped_cmd_pub_ = create_publisher<robot_interfaces_navigation::msg::StampedMotionCommand>(
+        "/cmd_vel_stamped", 10);
     error_pub_ = create_publisher<robot_interfaces::msg::TrackingError>("/tracking_error", 10);
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() { Tick(); });
   }
@@ -59,7 +88,8 @@ class PurePursuitControllerNode final : public rclcpp::Node {
         std::hypot(goal.x - pose.position.x, goal.y - pose.position.y);
     if (robot_path_tracking::IsFinalWaypointReached(
             nearest_index, path_->poses.size(), distance_to_goal, goal_tolerance_)) {
-      cmd_pub_->publish(geometry_msgs::msg::Twist{});
+      const geometry_msgs::msg::Twist stop_cmd{};
+      PublishCmd(stop_cmd);
       PublishError(nearest_index, lateral_error, 0.0, 0.0);
       return;
     }
@@ -75,9 +105,32 @@ class PurePursuitControllerNode final : public rclcpp::Node {
     geometry_msgs::msg::Twist cmd;
     cmd.linear.x = target_speed_;
     cmd.angular.z = std::clamp(target_speed_ * curvature, -max_angular_speed_, max_angular_speed_);
-    cmd_pub_->publish(cmd);
+    PublishCmd(cmd);
 
     PublishError(nearest_index, lateral_error, heading_error, cmd.linear.x);
+  }
+
+  void PublishCmd(const geometry_msgs::msg::Twist& cmd) {
+    cmd_pub_->publish(cmd);
+    if (!publish_stamped_cmd_ || motion_epoch_ == 0U) {
+      return;
+    }
+    robot_interfaces_navigation::msg::StampedMotionCommand stamped;
+    stamped.motion_epoch = motion_epoch_;
+    if (get_parameter("use_sim_time").as_bool()) {
+      stamped.clock_domain =
+          robot_interfaces_navigation::msg::StampedMotionCommand::CLOCK_DOMAIN_ROS_SIM_TIME;
+      stamped.stamp_ns = now().nanoseconds();
+    } else {
+      stamped.clock_domain =
+          robot_interfaces_navigation::msg::StampedMotionCommand::CLOCK_DOMAIN_MONOTONIC;
+      stamped.stamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+    }
+    stamped.source_id = source_id_;
+    stamped.twist = cmd;
+    stamped_cmd_pub_->publish(stamped);
   }
 
   size_t SelectTargetIndex(const int nearest_index, const double x, const double y,
@@ -120,11 +173,17 @@ class PurePursuitControllerNode final : public rclcpp::Node {
   double target_speed_;
   double max_angular_speed_;
   double goal_tolerance_;
+  bool publish_stamped_cmd_ = false;
+  std::uint64_t motion_epoch_ = 0U;
+  std::string source_id_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
   nav_msgs::msg::Odometry::SharedPtr odom_;
   nav_msgs::msg::Path::SharedPtr path_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
+  rclcpp::Publisher<robot_interfaces_navigation::msg::StampedMotionCommand>::SharedPtr
+      stamped_cmd_pub_;
   rclcpp::Publisher<robot_interfaces::msg::TrackingError>::SharedPtr error_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

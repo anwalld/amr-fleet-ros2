@@ -1957,6 +1957,16 @@ void MissionRunnerNode::ReleaseResourceForMission(const std::string& mission_id)
 }
 
 void MissionRunnerNode::ReleaseAllResourcesForMission(const std::string& mission_id) {
+  if (traffic_service_ && traffic_service_->PersistenceEnabled()) {
+    robot_tasks::RouteLockMap ignored_route_locks;
+    robot_tasks::RouteLockReservationMap ignored_route_reservations;
+    robot_tasks::TickMissionResourceCleanupBehaviorTree(
+        robot_tasks::MissionResourceCleanupBehaviorTreeInput{
+            facility_reservations_, facility_resource_by_mission_, ignored_route_locks,
+            ignored_route_reservations, mission_id});
+    traffic_service_->ReleaseRouteLocksForMission(mission_id);
+    return;
+  }
   robot_tasks::TickMissionResourceCleanupBehaviorTree(
       robot_tasks::MissionResourceCleanupBehaviorTreeInput{
           facility_reservations_, facility_resource_by_mission_, context_.route_locks,

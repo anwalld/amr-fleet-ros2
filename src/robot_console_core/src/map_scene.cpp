@@ -13,6 +13,7 @@
 
 #include <cmath>
 
+#include "robot_console_core/data_source.hpp"
 #include "robot_console_core/resource_id.hpp"
 
 namespace robot_console {
@@ -146,6 +147,11 @@ void MapScene::setBaseMap(const BaseMapInfo& info) {
   base_map_->setPos(toScene(info.origin_x, info.origin_y + info.image.height() * info.resolution));
 }
 
+void MapScene::setPoseSource(DataSource* source) {
+  pose_source_ = source;
+  rendered_pose_counts_.clear();
+}
+
 void MapScene::setPose(const PoseSample& pose) { pending_poses_.insert(pose.robot, pose); }
 
 void MapScene::setTraffic(const TrafficStateData& traffic) {
@@ -239,6 +245,16 @@ void MapScene::styleRobot(const QString& robot) {
 }
 
 void MapScene::flushPending() {
+  if (pose_source_) {
+    const auto snapshot = pose_source_->poseSnapshotForFrame();
+    if (snapshot) {
+      for (auto it = snapshot->cbegin(); it != snapshot->cend(); ++it) {
+        if (it->received <= rendered_pose_counts_.value(it.key())) continue;
+        rendered_pose_counts_.insert(it.key(), it->received);
+        setPose(it->pose);
+      }
+    }
+  }
   if (pending_poses_.isEmpty()) return;
   for (auto it = pending_poses_.cbegin(); it != pending_poses_.cend(); ++it) {
     const PoseSample& p = it.value();

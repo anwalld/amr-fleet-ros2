@@ -9,6 +9,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "robot_interfaces/msg/safety_state.hpp"
 #include "robot_interfaces_core/srv/set_control_mode.hpp"
+#include "robot_interfaces_navigation/msg/stamped_motion_command.hpp"
 #include "robot_teleop/cmd_vel_safety.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -32,6 +33,8 @@ class CmdVelMuxNode final : public rclcpp::Node {
     dynamic_angular_limit_radps_ = declare_parameter<double>("dynamic_angular_limit_radps", 0.6);
 
     cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+    stamped_cmd_pub_ = create_publisher<robot_interfaces_navigation::msg::StampedMotionCommand>(
+        "/muxed_cmd_vel_stamped", 10);
     active_pub_ = create_publisher<std_msgs::msg::String>("/cmd_vel_mux/active_source", 10);
     estop_state_pub_ = create_publisher<std_msgs::msg::Bool>("/emergency_stop/state", 10);
     takeover_state_pub_ = create_publisher<std_msgs::msg::Bool>("/cmd_vel_mux/manual_takeover", 10);
@@ -39,6 +42,14 @@ class CmdVelMuxNode final : public rclcpp::Node {
     AddInput("nav2", "/nav2_cmd_vel");
     AddInput("tracking", "/tracking_cmd_vel");
     AddInput("teleop", "/teleop_cmd_vel");
+    stamped_cmd_sub_ =
+        create_subscription<robot_interfaces_navigation::msg::StampedMotionCommand>(
+            "/cmd_vel_stamped", 10,
+            [this](robot_interfaces_navigation::msg::StampedMotionCommand::SharedPtr msg) {
+              if (!emergency_stop_ && !runtime_safety_stop_ && !manual_takeover_) {
+                stamped_cmd_pub_->publish(*msg);
+              }
+            });
     takeover_sub_ = create_subscription<std_msgs::msg::Bool>(
         "/manual_takeover/state", 10,
         [this](std_msgs::msg::Bool::SharedPtr msg) { manual_takeover_ = msg->data; });
@@ -170,7 +181,11 @@ class CmdVelMuxNode final : public rclcpp::Node {
   std::vector<rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr> subscriptions_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr takeover_sub_;
   rclcpp::Subscription<robot_interfaces::msg::SafetyState>::SharedPtr safety_sub_;
+  rclcpp::Subscription<robot_interfaces_navigation::msg::StampedMotionCommand>::SharedPtr
+      stamped_cmd_sub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
+  rclcpp::Publisher<robot_interfaces_navigation::msg::StampedMotionCommand>::SharedPtr
+      stamped_cmd_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr active_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr estop_state_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr takeover_state_pub_;

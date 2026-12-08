@@ -6,9 +6,32 @@ namespace robot_console {
 
 using namespace std::chrono_literals;
 
-RosBridge::RosBridge(QObject* parent) : DataSource(parent) {}
+RosBridge::RosBridge(QObject* parent) : DataSource(parent) {
+  connect(this, &RosBridge::poseSnapshotAvailable, this,
+          [this] { pose_wake_delivered_ = true; }, Qt::QueuedConnection);
+}
 
 RosBridge::~RosBridge() { stop(); }
+
+std::shared_ptr<const FleetPoseMap> RosBridge::latestPoseSnapshot() const {
+  return std::atomic_load(&pose_snapshot_);
+}
+
+std::shared_ptr<const FleetPoseMap> RosBridge::poseSnapshotForFrame() {
+  if (pose_wake_delivered_) {
+    pose_wake_delivered_ = false;
+    // 先允许生产者排下一次唤醒，再读取这一帧的快照。
+    pose_notify_pending_.store(false);
+  }
+  return latestPoseSnapshot();
+}
+
+std::optional<PoseSample> RosBridge::latestPose(const QString& robot) const {
+  const auto snapshot = latestPoseSnapshot();
+  const auto it = snapshot->constFind(robot);
+  if (it == snapshot->cend()) return std::nullopt;
+  return it->pose;
+}
 
 std::map<std::string, std::string> RosBridge::parseOdomOverrides(const std::vector<std::string>& items) {
   std::map<std::string, std::string> out;
@@ -255,7 +278,12 @@ void RosBridge::ensureOdomSubscriptions(const std::vector<std::string>& robot_id
     // best effort 能同时接上 reliable 和 best effort 的发布者。
     odom_subs_[id] = node_->create_subscription<nav_msgs::msg::Odometry>(
         topic, rclcpp::SensorDataQoS(), [this, robot](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
-          emit poseReceived(poseFromOdom(robot, *msg));
+          auto next = std::make_shared<FleetPoseMap>(*latestPoseSnapshot());
+          auto& entry = (*next)[robot];
+          entry.pose = poseFromOdom(robot, *msg);
+          ++entry.received;
+          std::atomic_store(&pose_snapshot_, std::shared_ptr<const FleetPoseMap>(std::move(next)));
+          if (!pose_notify_pending_.exchange(true)) emit poseSnapshotAvailable();
         });
     RCLCPP_INFO(node_->get_logger(), "订阅 %s 的位置：%s", id.c_str(), topic.c_str());
   }

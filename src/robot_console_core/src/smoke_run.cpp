@@ -2,7 +2,6 @@
 
 #include <QTextStream>
 
-#include "robot_console_core/data_source.hpp"
 #include "robot_console_core/map_view.hpp"
 
 namespace robot_console {
@@ -47,6 +46,7 @@ void SmokeRun::maybeBegin() {
   wait_timer_.stop();
   metrics_.begin();
   begin_ms_ = clock_();
+  begin_poses_ = source_->latestPoseSnapshot();
   if (view_) view_->setMetrics(&metrics_);
   run_timer_.start(static_cast<int>(seconds_ * 1000.0));
 }
@@ -56,6 +56,16 @@ void SmokeRun::finish() {
   finished_ = true;
   if (view_) view_->setMetrics(nullptr);
   const double duration = static_cast<double>(clock_() - begin_ms_) / 1000.0;
+  const auto end_poses = source_->latestPoseSnapshot();
+  if (begin_poses_ && end_poses) {
+    for (auto it = end_poses->cbegin(); it != end_poses->cend(); ++it) {
+      const auto begin = begin_poses_->constFind(it.key());
+      const quint64 received_before = begin == begin_poses_->cend() ? 0 : begin->received;
+      if (it->received > received_before) {
+        metrics_.countPose(it.key(), it->received - received_before);
+      }
+    }
+  }
   QString error;
   if (!metrics_.writeTsv(out_path_, duration, source_->serviceTimeouts(), &error)) {
     QTextStream(stderr) << "冒烟：" << error << '\n';

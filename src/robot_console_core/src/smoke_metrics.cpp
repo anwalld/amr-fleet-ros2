@@ -28,8 +28,8 @@ void SmokeMetrics::countEvent() {
   if (active_) ++events_;
 }
 
-void SmokeMetrics::countPose(const QString& robot) {
-  if (active_) ++pose_counts_[robot];
+void SmokeMetrics::countPose(const QString& robot, quint64 count) {
+  if (active_) pose_counts_[robot] += count;
 }
 
 void SmokeMetrics::addLatencyMs(double ms) {

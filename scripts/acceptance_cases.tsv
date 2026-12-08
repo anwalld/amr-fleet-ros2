@@ -81,6 +81,7 @@ safety	intersection_lock	check_intersection_lock.sh	self	20	60	upstream
 safety	traffic_deadlock	check_traffic_deadlock_detection.sh	self	20	60	upstream
 safety	fault_supervisor	check_fault_supervisor.sh	amr_demo	30	60	upstream
 safety	system_health	check_system_health.sh	mock_bringup	10	60	upstream
+safety	motion_epoch_health_latch	check_motion_epoch_and_health_latch.sh	self	40	120	rework
 ops	rest_gateway	check_rest_gateway.sh	self	30	60	upstream
 ops	rest_workflow	check_rest_workflow_controls.sh	self	30	60	upstream
 ops	operator_snapshot	check_operator_snapshot.sh	amr_demo	70	140	upstream
@@ -107,7 +108,7 @@ ops	navigate_sequence_controls	check_navigate_sequence_controls.sh	core	30	60	re
 ops	chassis_mock	check_chassis_mock.sh	mock_bringup	30	60	rework
 ops	manual_takeover	check_manual_takeover.sh	mock_bringup	50	100	rework
 ops	navigate_sequence_nav2_pause	check_navigate_sequence_nav2_pause.sh	self	20	60	rework
-ops	navigate_sequence_cancel	check_navigate_sequence_cancel.sh	self	20	60	rework
+ops	navigate_sequence_cancel	check_navigate_sequence_cancel.sh	self	40	120	rework
 ops	path_tracking	check_path_tracking.sh	self	30	60	rework
 ops	imu_calibration	check_imu_calibration.sh	self	20	60	rework
 ops	legacy_entries	check_legacy_entries.sh	core	10	60	rework

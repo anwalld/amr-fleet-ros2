@@ -17,7 +17,7 @@ class SmokeMetrics {
   void countSnapshot(const QStringList& fleet_robot_ids);
   void countTraffic();
   void countEvent();
-  void countPose(const QString& robot);
+  void countPose(const QString& robot, quint64 count = 1);
   void addLatencyMs(double ms);
   void addLatencySkipped();
   void addFrame(double paint_ms);

@@ -177,4 +177,39 @@ DeadlockTrackUpdate TrackDeadlocks(
     ActiveDeadlockMap& active, const std::vector<WaitCycle>& current, double now_s,
     double yield_timeout_s);
 
+// 3.4 rolling 退避全退路原子预占：规划快照复核 + 全路径无部分提交预占。
+struct BackoffReservationSnapshot {
+  RouteLockMap route_locks;
+  RouteLockRevisionMap route_lock_revisions;
+  std::unordered_set<std::string> manual_route_blocks;
+  RouteHoldMap route_holds;
+  RouteWaitQueueMap route_wait_queues;
+};
+
+struct BackoffPreallocationResult {
+  bool reserved = false;
+  std::vector<std::string> resource_ids;
+  std::vector<std::uint64_t> resource_revisions;
+  std::string message;
+};
+
+bool BackoffStateMatchesSnapshot(
+    const BackoffReservationSnapshot& snapshot,
+    const RouteLockMap& route_locks,
+    const RouteLockRevisionMap& route_lock_revisions,
+    const std::unordered_set<std::string>& manual_route_blocks,
+    const RouteHoldMap& route_holds,
+    const RouteWaitQueueMap& route_wait_queues);
+
+BackoffPreallocationResult PrepareRollingBackoffReservation(
+    const DeadlockYieldPlan& plan,
+    const BackoffReservationSnapshot& expected_snapshot,
+    bool include_intersection_locks,
+    RouteLockMap& route_locks,
+    RouteLockRevisionMap& route_lock_revisions,
+    std::uint64_t& next_revision,
+    const std::unordered_set<std::string>& manual_route_blocks,
+    const RouteHoldMap& route_holds,
+    const RouteWaitQueueMap& route_wait_queues);
+
 }  // namespace robot_tasks

@@ -271,9 +271,8 @@ MissionRunnerNode::CancelResult MissionRunnerNode::RequestActiveMissionCancel(
     return {CancelOutcome::kCommitted, transition->message};
   }
   SetState("CANCELING", message, true);
-  if (current_goal_handle_) {
-    action_client_->async_cancel_goal(current_goal_handle_);
-  }
+  // 4.3：末代撤销登记（含句柄尚未返回的迟到取消补偿）。
+  action_lifecycle_->HaltSlot("navigate_sequence");
   if (use_legacy_cancel_service_) {
     SendControlRequest(cancel_client_, cancel_service_name_);
   }

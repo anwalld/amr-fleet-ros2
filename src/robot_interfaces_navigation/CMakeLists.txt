@@ -13,6 +13,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MapZone.msg"
   "msg/LocalizationHealth.msg"
   "msg/SafetyState.msg"
+  "msg/StampedMotionCommand.msg"
+  "msg/HealthSpeedCap.msg"
   "srv/ListMaps.srv"
   "srv/SetActiveMap.srv"
   "srv/ListMapZones.srv"

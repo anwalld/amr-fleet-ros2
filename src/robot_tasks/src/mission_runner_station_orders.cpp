@@ -652,6 +652,12 @@ void MissionRunnerNode::GetOrderFulfillmentStatus(
 void MissionRunnerNode::SubmitStationTransportOrder(
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationTransportOrder::Request>& request,
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationTransportOrder::Response>& response) {
+  if (HealthDispatchBlocked()) {
+    response->success = false;
+    response->message = "new station transport dispatch paused by /system_health/speed_cap";
+    response->queue_size = static_cast<int>(mission_queue_.size());
+    return;
+  }
   const auto previous_order_sequence = next_station_order_sequence_;
   auto profile = CreateStationTransportOrderProfile(*request, response);
   if (!profile.has_value()) {
@@ -716,13 +722,9 @@ void MissionRunnerNode::SubmitStationTransportOrder(
   // whole_route（旧行为）：入队时锁整条路径，拿不到就拒绝。
   // rolling：入队只校验路径存在（上面的 gate），不锁；执行时按边申请。
   const bool whole_route = !traffic_service_->Rolling();
-  auto previous_locks = whole_route ? context_.route_locks : robot_tasks::RouteLockMap{};
-  auto previous_reservations = whole_route ? context_.route_locks_by_mission
-                                           : robot_tasks::RouteLockReservationMap{};
-  auto previous_revisions = whole_route ? context_.route_lock_revisions
-                                        : robot_tasks::RouteLockRevisionMap{};
-  const auto previous_lock_sequence = context_.next_route_lock_revision;
+  robot_tasks::TrafficLockState previous_lock_state;
   if (whole_route) {
+    previous_lock_state = static_cast<const robot_tasks::TrafficLockState&>(context_);
     std::string route_lock_message;
     // M3：占用者统一为车辆号，按任务号记录这张工单锁了哪些资源。
     if (!traffic_service_->ReserveRouteLocksForMission(
@@ -766,10 +768,11 @@ void MissionRunnerNode::SubmitStationTransportOrder(
       station_transport_executions_.insert(std::move(previous_execution));
     }
     if (whole_route) {
-      context_.route_locks.swap(previous_locks);
-      context_.route_locks_by_mission.swap(previous_reservations);
-      context_.route_lock_revisions.swap(previous_revisions);
-      context_.next_route_lock_revision = previous_lock_sequence;
+      std::string rollback_error;
+      if (!traffic_service_->RollbackMissionRouteReservation(
+              std::move(previous_lock_state), &rollback_error)) {
+        response->message += "; route lock rollback failed: " + rollback_error;
+      }
     }
     next_station_order_sequence_ = previous_order_sequence;
   }
@@ -779,6 +782,12 @@ void MissionRunnerNode::SubmitStationTransportOrder(
 void MissionRunnerNode::SubmitStationOrderBatch(
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationOrderBatch::Request>& request,
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationOrderBatch::Response>& response) {
+  if (HealthDispatchBlocked()) {
+    response->success = false;
+    response->message = "new station order batch paused by /system_health/speed_cap";
+    response->queue_size = static_cast<int>(mission_queue_.size());
+    return;
+  }
   std::vector<std::string> sanitized_order_ids;
   sanitized_order_ids.reserve(request->order_ids.size());
   for (const auto& order_id : request->order_ids) {
@@ -901,6 +910,12 @@ void MissionRunnerNode::EstimateStationTransport(
 void MissionRunnerNode::SubmitStationSequenceTask(
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationSequenceTask::Request>& request,
     const std::shared_ptr<robot_interfaces_mission::srv::SubmitStationSequenceTask::Response>& response) {
+  if (HealthDispatchBlocked()) {
+    response->success = false;
+    response->message = "new station sequence task paused by /system_health/speed_cap";
+    response->queue_size = static_cast<int>(mission_queue_.size());
+    return;
+  }
   const auto catalog = robot_tasks::LoadStationCatalog(context_.station_file);
   if (!catalog.has_value()) {
     response->success = false;
@@ -1509,16 +1524,23 @@ void MissionRunnerNode::SendStationTransportGoal(
       HandleStationTransportNavigationResult(context, succeeded, canceled, message);
     };
   }
+  if (action_lifecycle_ && action_lifecycle_->HasControlledWait("navigate_sequence")) {
+    if (motion_epoch_sync_) {
+      motion_epoch_sync_->Seal(true);
+    }
+    on_result(false, false, "previous navigation goal cancellation still pending");
+    return;
+  }
   const auto navigation_generation = ++navigation_generation_;
+  ++motion_epoch_;
+  const auto lifecycle_token = action_lifecycle_->StartRequest("navigate_sequence");
   auto options = rclcpp_action::Client<NavigateSequence>::SendGoalOptions();
   options.goal_response_callback =
-      [this, context, on_result, navigation_generation](
+      [this, context, on_result, navigation_generation, lifecycle_token](
           GoalHandleNavigateSequence::SharedPtr goal_handle) {
+        action_lifecycle_->OnGoalResponse("navigate_sequence", lifecycle_token, goal_handle);
         if (navigation_generation != navigation_generation_ ||
             !MatchesActiveStationTransportContext(context)) {
-          if (goal_handle) {
-            action_client_->async_cancel_goal(goal_handle);
-          }
           return;
         }
         if (!goal_handle) {
@@ -1530,7 +1552,7 @@ void MissionRunnerNode::SendStationTransportGoal(
         current_goal_handle_ = goal_handle;
         PersistRestartState();
         if (cancellation_requested_) {
-          action_client_->async_cancel_goal(goal_handle);
+          action_lifecycle_->HaltSlot("navigate_sequence");
           return;
         }
         if (paused_.RunnerPaused()) {
@@ -1548,8 +1570,9 @@ void MissionRunnerNode::SendStationTransportGoal(
             true);
       };
   options.result_callback =
-      [this, context, on_result, navigation_generation](
+      [this, context, on_result, navigation_generation, lifecycle_token](
           const GoalHandleNavigateSequence::WrappedResult& result) {
+        action_lifecycle_->OnTerminal("navigate_sequence", lifecycle_token);
         if (navigation_generation != navigation_generation_ ||
             !MatchesActiveStationTransportContext(context)) {
           return;
@@ -1562,10 +1585,11 @@ void MissionRunnerNode::SendStationTransportGoal(
         on_result(succeeded, canceled, result.result ? result.result->message : "");
       };
   options.feedback_callback =
-      [this, context, navigation_generation](
+      [this, context, navigation_generation, lifecycle_token](
           GoalHandleNavigateSequence::SharedPtr,
           const std::shared_ptr<const NavigateSequence::Feedback> feedback) {
-        if (navigation_generation != navigation_generation_ ||
+        if (!action_lifecycle_->IsCurrentFeedback("navigate_sequence", lifecycle_token) ||
+            navigation_generation != navigation_generation_ ||
             !MatchesActiveStationTransportContext(context)) {
           return;
         }

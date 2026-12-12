@@ -534,6 +534,8 @@ class RestApiGatewayTests(unittest.TestCase):
 
 
 class ExternalCallbackOutboxTests(unittest.TestCase):
+    # Keep the fixture on loopback even when the host exports HTTP_PROXY.
+    @mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
     def test_atomic_lock_idempotency_header_and_immediate_replay(self):
         received_headers = []
         fail_first = {"flag": True}

@@ -1,0 +1,6 @@
+defect	round	outcome	evidence	introduced_defect
+shard-publication	1	fixed	scripts/test_cluster_sim_batch.py 19 tests on Linux including short write, directory and summary rejection	""
+allocate-fields	1	fixed	test_allocate_and_submit_share_fingerprint_fields verifies adapter arguments	""
+telemetry-truncation	1	fixed	RejectsTruncatedMappingAndRecoversOnSameInode passes after reproducing exit 135	""
+callback-loopback	1	fixed	ExternalCallbackOutboxTests passes with host proxy enabled	""
+legacy-scan-errors	1	fixed	missing rg returns 127 before live audit	""

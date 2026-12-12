@@ -71,6 +71,23 @@ void WritePageToFile(const std::filesystem::path& file, const lm_edge_telemetry_
   ::close(fd);
 }
 
+TEST(EdgeTelemetryMonitorTest, RejectsTruncatedMappingAndRecoversOnSameInode) {
+  TempDir dir;
+  const auto file = dir.path() / "edge.shm";
+  WritePageToFile(file, MakeValidPage(2U, 1000U, 800U, 500U, 0U));
+  robot_utils::EdgeTelemetryReader reader(file.string());
+  ASSERT_EQ(reader.Read().status, robot_utils::EdgeTelemetryReadStatus::kOk);
+
+  for (const auto size : {319U, 0U}) {
+    std::filesystem::resize_file(file, size);
+    EXPECT_EQ(reader.Read().status, robot_utils::EdgeTelemetryReadStatus::kInvalidFileSize);
+    WritePageToFile(file, MakeValidPage(4U, 2000U, 900U, 500U, 0U));
+    const auto read = reader.Read();
+    ASSERT_EQ(read.status, robot_utils::EdgeTelemetryReadStatus::kOk);
+    EXPECT_EQ(read.snapshot.runq_p99_us, 900U);
+  }
+}
+
 TEST(EdgeTelemetryMonitorTest, AbiSizeAndStaleSampleDetection) {
   static_assert(sizeof(lm_edge_telemetry_shm) == 320U, "ABI must be 320 bytes");
   static_assert(alignof(lm_edge_telemetry_shm) == 64U, "ABI must be 64-byte aligned");

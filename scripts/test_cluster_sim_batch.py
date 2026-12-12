@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import json
 import os
 from pathlib import Path
 import signal
@@ -310,6 +311,89 @@ class OrchestrationAndClusterTests(unittest.TestCase):
         summary_b = batch.validate_summary_file(winners["shard_b"])
         self.assertEqual(summary_b["job_id"], "shard_b")
         self.assertEqual(summary_b["exit_code"], 0)
+
+    def test_short_writes_and_symlink_summary(self):
+        payload = {"job_id": "a", "attempt_id": 1, "exit_code": 0}
+        real_write = os.write
+        with patch.object(os, "write", side_effect=lambda fd, buf: real_write(fd, buf[:5])):
+            summary = batch.write_summary_durable(self.root, payload)
+        self.assertEqual(batch.validate_summary_file(self.root), payload)
+        other = self.root / "other"
+        other.mkdir()
+        (other / "summary.json").symlink_to(summary)
+        with self.assertRaises(ValueError):
+            batch.validate_summary_file(other)
+
+    def test_rejects_ambiguous_job_or_attempt_directories(self):
+        root = self.root / "work"
+        root.mkdir()
+        (root / "alias").symlink_to(self.root, target_is_directory=True)
+        for job, attempt in [(".", 1), ("..", 2), ("alias", 3), ("ok", True), ("ok", 1.5)]:
+            with self.subTest(job=job, attempt=attempt), self.assertRaises(ValueError):
+                batch._prepare_attempt_dir(root, job, attempt)
+
+    def test_relative_work_root_exposes_usable_child_paths(self):
+        root = Path(os.path.relpath(self.root))
+        worker = (
+            "import os, pathlib\n"
+            "for name in ('LM_ATTEMPT_DIR', 'ROBOT_CHILD_PGIDS_FILE'):\n"
+            "    assert pathlib.Path(os.environ[name]).is_absolute()\n"
+            "assert pathlib.Path(os.environ['LM_ATTEMPT_DIR']).samefile('.')\n"
+        )
+        winners = batch.run_local_pool_batch(
+            root, [("relative", 1, [sys.executable, "-B", "-c", worker])],
+            concurrency=1, timeout_s=5, nightly_lock_path=self.root / "no.lock",
+        )
+        self.assertIn("relative", winners)
+
+    def test_allocate_and_submit_share_fingerprint_fields(self):
+        payload = {"job_id": "job", "attempt_id": 1, "exit_code": 0}
+        tail = json.dumps({"summary": payload, "sha256": batch.compute_summary_sha256(payload)})
+        responses = [
+            {"task_id": "t", "worker_addr": "w", "ticket_id": "k"},
+            {"exit_code": 0, "stdout_tail": tail},
+        ]
+        with patch.object(batch.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, json.dumps(r)) for r in responses
+        ]) as run:
+            batch.run_lm_cluster_attempt(
+                Path(os.path.relpath(self.root)), "job", 1, "/bin/example", ["a b"], ["client"],
+                nightly_lock_path=self.root / "no.lock", domain_id=41, timeout_s=17,
+            )
+        allocate, submit = [c.args[0][2:] for c in run.call_args_list]
+        expected = {
+            "--command": "/bin/example", "--args-json": '["a b"]',
+            "--timeout-s": "17", "--ros-domain-id": "41",
+            "--attempt-work-dir": str(self.root.resolve() / "job" / "attempt_1"),
+        }
+        for argv in (allocate, submit):
+            fields = dict(zip(argv[::2], argv[1::2]))
+            self.assertEqual({key: fields[key] for key in expected}, expected)
+
+    def test_remote_rejects_invalid_results_even_with_matching_digest(self):
+        valid = {"job_id": "remote", "attempt_id": 1, "exit_code": 0}
+        for i, (changes, state, rc) in enumerate([
+            ({"exit_code": 1}, "SUCCEEDED", 0),
+            ({"exit_code": False}, "SUCCEEDED", 0),
+            ({"attempt_id": "1"}, "SUCCEEDED", 0),
+            ({"attempt_id": True}, "SUCCEEDED", 0),
+            ({}, "FAILED", 0),
+            ({}, "SUCCEEDED", False),
+        ]):
+            root = self.root / str(i)
+            summary = {**valid, **changes}
+            tail = json.dumps({"summary": summary, "sha256": batch.compute_summary_sha256(summary)})
+            responses = [
+                {"task_id": "t", "worker_addr": "w", "ticket_id": "k"},
+                {"state": state, "exit_code": rc, "stdout_tail": tail},
+            ]
+            with self.subTest(i=i), patch.object(batch.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, json.dumps(r)) for r in responses
+            ]):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    batch.run_lm_cluster_attempt(root, "remote", 1, "run", [], ["client"],
+                                                 nightly_lock_path=self.root / "no.lock")
+                self.assertFalse(os.path.lexists(root / "remote" / "COMMITTED"))
 
     def test_lm_cluster_stub_allocate_submit_query_and_sha256_check(self):
         work_root = self.root / "remote_work"

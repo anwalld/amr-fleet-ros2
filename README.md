@@ -113,4 +113,4 @@ colcon test --parallel-workers 2
 colcon test-result --all --verbose
 ```
 
-[GitHub Actions](.github/workflows/ci.yml) 在无 GPU 环境排除 Gazebo 实时用例 `sim_model_runtime`。旧服务客户端审计 `bash scripts/check_robot_interfaces_legacy_usage.sh` 需要 ripgrep 和运行中的 ROS 图。正式共同夜跑有单独授权、互斥锁与冻结快照要求，流程见 [Dagu](dagu/README.md)。规格与验收入口见 [OpenSpec](openspec/specs/)、[用例表](scripts/acceptance_cases.tsv) 和[交接索引](docs/handoffs/README.md)。
+[GitHub Actions](.github/workflows/ci.yml) 使用 Docker 的 `--init` 回收分片超时后的孤儿进程。在常驻容器里用 `docker exec` 运行测试时，启动容器也要加 `--init`。CI 在无 GPU 环境排除 Gazebo 实时用例 `sim_model_runtime`。旧服务客户端审计 `bash scripts/check_robot_interfaces_legacy_usage.sh` 需要 ripgrep 和运行中的 ROS 图。正式共同夜跑有单独授权、互斥锁与冻结快照要求，流程见 [Dagu](dagu/README.md)。规格与验收入口见 [OpenSpec](openspec/specs/)、[用例表](scripts/acceptance_cases.tsv) 和[交接索引](docs/handoffs/README.md)。

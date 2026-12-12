@@ -4,3 +4,4 @@ allocate-fields	1	fixed	test_allocate_and_submit_share_fingerprint_fields verifi
 telemetry-truncation	1	fixed	RejectsTruncatedMappingAndRecoversOnSameInode passes after reproducing exit 135	""
 callback-loopback	1	fixed	ExternalCallbackOutboxTests passes with host proxy enabled	""
 legacy-scan-errors	1	fixed	missing rg returns 127 before live audit	""
+ci-orphan-reaping	1	fixed	Docker exec with --init passes 19/19 vs 18/19 without init, see verification.md	""

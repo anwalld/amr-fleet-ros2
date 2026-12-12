@@ -11,7 +11,10 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
-    container: ros:jazzy
+    container:
+      image: ros:jazzy
+      # 分片超时用例包含 setsid 子进程，需由 PID 1 回收孤儿进程。
+      options: --init
     steps:
       - uses: actions/checkout@v4
 

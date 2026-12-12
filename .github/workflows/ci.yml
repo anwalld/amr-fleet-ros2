@@ -11,7 +11,10 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
-    container: ros:jazzy
+    container:
+      image: ros:jazzy
+      # 分片超时用例包含 setsid 子进程，需由 PID 1 回收孤儿进程。
+      options: --init
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +28,8 @@ jobs:
           python3 scripts/lint_service_response.py
           bash scripts/check_robot_interfaces_split.sh
           python3 -m py_compile scripts/*.py tools/*.py
-          bash -n scripts/*.sh
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 -B -m unittest scripts.test_cluster_sim_batch
 
       - name: 安装依赖（rosdep）
         shell: bash

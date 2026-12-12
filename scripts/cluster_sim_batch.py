@@ -168,7 +168,12 @@ def write_summary_durable(attempt_dir: Path, payload: Dict[str, Any]) -> Path:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
     fd = os.open(summary_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
-        os.write(fd, encoded.encode("utf-8"))
+        remaining = memoryview(encoded.encode("utf-8"))
+        while remaining:
+            written = os.write(fd, remaining)
+            if written == 0:
+                raise OSError(errno.EIO, "short write to summary.json")
+            remaining = remaining[written:]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -182,10 +187,26 @@ def validate_summary_file(
     expected_job_id: Optional[str] = None,
     expected_attempt_id: Optional[int] = None,
     expected_exit_code: Optional[int] = None,
+    sync: bool = False,
 ) -> Dict[str, Any]:
     """Validate summary.json schema, types, and identity reconciliation before committing."""
     summary_path = attempt_dir / "summary.json"
-    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not stat.S_ISREG(summary_path.lstat().st_mode):
+        raise ValueError("summary.json must be a regular file")
+    with summary_path.open("r", encoding="utf-8") as stream:
+        data = json.load(stream)
+        _validate_summary(data, expected_job_id, expected_attempt_id, expected_exit_code)
+        if sync:
+            os.fsync(stream.fileno())
+    return data
+
+
+def _validate_summary(
+    data: Any,
+    expected_job_id: Optional[str],
+    expected_attempt_id: Optional[int],
+    expected_exit_code: Optional[int],
+) -> None:
     if not isinstance(data, dict):
         raise ValueError("summary.json must be a JSON object")
     for required in ("job_id", "attempt_id", "exit_code"):
@@ -209,17 +230,18 @@ def validate_summary_file(
         raise ValueError(
             f"summary.json exit_code mismatch: got {data['exit_code']!r}, expected {expected_exit_code!r}"
         )
-    return data
 
 
 def _prepare_attempt_dir(work_root: Path, job_id: str, attempt_id: int) -> Tuple[Path, str, Path]:
-    if not _JOB_NAME.fullmatch(job_id):
+    if job_id in (".", "..") or not _JOB_NAME.fullmatch(job_id):
         raise ValueError(f"Invalid job_id: {job_id!r}")
-    if attempt_id < 1:
+    if type(attempt_id) is not int or attempt_id < 1:
         raise ValueError(f"Invalid attempt_id: {attempt_id}")
     attempt_name = f"attempt_{attempt_id}"
     job_dir = work_root / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
+    if not stat.S_ISDIR(job_dir.lstat().st_mode):
+        raise ValueError("job directory must not be a symbolic link")
     attempt_dir = job_dir / attempt_name
     attempt_dir.mkdir(parents=False, exist_ok=False)
     return job_dir, attempt_name, attempt_dir
@@ -398,8 +420,8 @@ def run_local_pool_batch(
             env = os.environ.copy()
             env["KEEP_ROS_DOMAIN_ID"] = "1"
             env["ROS_DOMAIN_ID"] = str(domain)
-            env["LM_ATTEMPT_DIR"] = str(attempt_dir)
-            env["ROBOT_CHILD_PGIDS_FILE"] = str(child_pgids_file)
+            env["LM_ATTEMPT_DIR"] = str(attempt_dir.resolve())
+            env["ROBOT_CHILD_PGIDS_FILE"] = str(child_pgids_file.resolve())
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=str(attempt_dir),
@@ -425,7 +447,7 @@ def run_local_pool_batch(
             summary_path = attempt_dir / "summary.json"
             if rc != 0:
                 return job_id, None
-            if not summary_path.exists():
+            if not os.path.lexists(summary_path):
                 write_summary_durable(
                     attempt_dir,
                     {
@@ -444,6 +466,7 @@ def run_local_pool_batch(
                         expected_job_id=job_id,
                         expected_attempt_id=attempt_id,
                         expected_exit_code=0,
+                        sync=True,
                     )
                 except (ValueError, OSError, json.JSONDecodeError):
                     return job_id, None
@@ -510,26 +533,26 @@ def run_lm_cluster_attempt(
             )
         return json.loads(proc.stdout)
 
-    alloc = _invoke(["allocate", "--job-id", job_id, "--attempt-id", str(attempt_id)])
+    # The Manager requires the Worker task fingerprint at allocation time.
+    # Give the mTLS adapter exactly the fields it will submit to the Worker.
+    task_args = [
+        "--job-id", job_id,
+        "--attempt-id", str(attempt_id),
+        "--ros-domain-id", str(domain_id),
+        "--attempt-work-dir", str(attempt_dir.resolve()),
+        "--timeout-s", str(timeout_s),
+        "--command", command,
+        "--args-json", json.dumps(list(args)),
+    ]
+    alloc = _invoke(["allocate", *task_args])
     task_id = str(alloc["task_id"])
     worker_addr = str(alloc["worker_addr"])
     ticket_id = str(alloc["ticket_id"])
 
-    submit_resp = _invoke(
-        [
-            "submit",
-            "--task-id", task_id,
-            "--job-id", job_id,
-            "--attempt-id", str(attempt_id),
-            "--worker-addr", worker_addr,
-            "--ticket-id", ticket_id,
-            "--ros-domain-id", str(domain_id),
-            "--attempt-work-dir", str(attempt_dir),
-            "--timeout-s", str(timeout_s),
-            "--command", command,
-            "--args-json", json.dumps(list(args)),
-        ]
-    )
+    submit_resp = _invoke([
+        "submit", "--task-id", task_id, "--worker-addr", worker_addr,
+        "--ticket-id", ticket_id, *task_args,
+    ])
 
     result = submit_resp
     if submit_resp.get("state") in ("RUNNING", "PENDING"):
@@ -550,9 +573,11 @@ def run_lm_cluster_attempt(
                 raise RuntimeError(f"remote attempt ended in state {q.get('state')}")
         else:
             raise TimeoutError(f"remote attempt {job_id}/{attempt_id} timed out polling")
+    elif submit_resp.get("state") not in (None, "SUCCEEDED"):
+        raise RuntimeError(f"remote attempt ended in state {submit_resp.get('state')}")
 
-    exit_code = int(result.get("exit_code", -1))
-    if exit_code != 0:
+    exit_code = result.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
         raise RuntimeError(f"remote attempt failed with exit_code={exit_code}")
 
     envelope = json.loads(result["stdout_tail"])
@@ -562,8 +587,7 @@ def run_lm_cluster_attempt(
     if actual_sha != expected_sha:
         raise ValueError(f"remote summary sha256 mismatch: expected {expected_sha}, got {actual_sha}")
 
-    if summary.get("job_id") != job_id or int(summary.get("attempt_id", -1)) != attempt_id:
-        raise ValueError("remote summary job_id/attempt_id mismatch")
+    _validate_summary(summary, job_id, attempt_id, 0)
 
     write_summary_durable(attempt_dir, summary)
     try:

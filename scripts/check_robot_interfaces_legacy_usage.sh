@@ -20,35 +20,46 @@ report_match() {
   fi
 }
 
-rg -n "robot_interfaces/srv/" scripts src/robot_simulation tools \
+# ripgrep returns 1 for no matches. Other failures must fail the audit.
+scan() {
+  local rc=0
+  rg "$@" || rc=$?
+  if (( rc > 1 )); then
+    echo "legacy interface scan failed (rg exit ${rc})" >&2
+    return "${rc}"
+  fi
+}
+
+scan -n "robot_interfaces/srv/" scripts src/robot_simulation tools \
   --glob '!scripts/check_robot_interfaces_legacy_usage.sh' \
-  >"${tmp_dir}/static_service_type.txt" || true
+  >"${tmp_dir}/static_service_type.txt"
 report_match "legacy robot_interfaces/srv service type found in scripts/src/robot_simulation/tools:" \
   "${tmp_dir}/static_service_type.txt"
 
-rg -n \
+scan -n \
   "create_client<robot_interfaces::srv|rclcpp::Client<robot_interfaces::srv|service_call\\([^\\n]*robot_interfaces/srv" \
   src scripts tools \
   --glob '!scripts/check_robot_interfaces_legacy_usage.sh' \
-  >"${tmp_dir}/static_clients.txt" || true
+  >"${tmp_dir}/static_clients.txt"
 report_match "legacy robot_interfaces service client found in repository code:" \
   "${tmp_dir}/static_clients.txt"
 
 # check_legacy_entries.sh 是旧入口兼容用例（ops:legacy_entries），唯一允许直接调用旧入口的脚本。
-rg -nP \
+scan -nP \
   "robot_interfaces/srv/Submit|/submit_transport_order|/submit_station_transport_order|(?<!/v2)/submit_fleet_station_task|/submit_business_order|/submit_scenario_task|/submit_scenario_workflow|/submit_vda5050_order|/submit_picking_wave|/submit_replenishment_order|/submit_milk_run" \
   scripts src/robot_simulation tools \
   --glob '!scripts/check_robot_interfaces_legacy_usage.sh' \
   --glob '!scripts/check_legacy_entries.sh' \
-  | grep -v "兼容入口" >"${tmp_dir}/legacy_submit_examples.txt" || true
+  >"${tmp_dir}/legacy_submit_all.txt"
+sed '/兼容入口/d' "${tmp_dir}/legacy_submit_all.txt" >"${tmp_dir}/legacy_submit_examples.txt"
 report_match "legacy Submit* usage found outside compatibility notes:" \
   "${tmp_dir}/legacy_submit_examples.txt"
 
-rg -n \
+scan -n \
   '"/v2/submit_(transport_order|vda5050_order|business_order|scenario_task|scenario_workflow|picking_wave|replenishment_order|milk_run)"' \
   src scripts tools \
   --glob '!scripts/check_robot_interfaces_legacy_usage.sh' \
-  >"${tmp_dir}/legacy_submit_v2_servers.txt" || true
+  >"${tmp_dir}/legacy_submit_v2_servers.txt"
 report_match "legacy Submit* v2 service registration found in repository code:" \
   "${tmp_dir}/legacy_submit_v2_servers.txt"
 

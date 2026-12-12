@@ -88,10 +88,13 @@ class EdgeTelemetryReader {
       res.message = "stat failed: " + std::string(std::strerror(errno));
       return res;
     }
-    if (!S_ISREG(path_stat.st_mode)) {
+    // A producer may truncate an existing inode between reads. Do not touch
+    // the cached mapping after observing a short file (SIGBUS at size zero).
+    if (!S_ISREG(path_stat.st_mode) ||
+        path_stat.st_size < static_cast<off_t>(LM_TELEMETRY_SIZE_BYTES)) {
       Unmap();
       res.status = EdgeTelemetryReadStatus::kInvalidFileSize;
-      res.message = "telemetry shm path is not a regular file";
+      res.message = "telemetry shm file too small or non-regular";
       return res;
     }
 

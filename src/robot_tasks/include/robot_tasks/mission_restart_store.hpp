@@ -37,6 +37,10 @@ struct MissionRestartSnapshot {
   std::vector<QueuedMission> queue;
   std::unordered_set<std::string> paused_workflows;
   std::string mission_id;
+  std::string active_workflow_order_id;
+  std::string active_batch_id;
+  std::string active_order_id;
+  bool active_ownership_ambiguous = false;
   std::string goal_uuid;
   std::uint64_t pause_revision = 0;
   unsigned pause_mask = 0;
@@ -113,13 +117,29 @@ class MissionRestartStore {
     if (!(in >> version >> std::quoted(data.robot_id) >> std::quoted(data.mission_id)
           >> std::quoted(data.goal_uuid) >> data.pause_revision >> data.pause_mask
           >> data.mission_busy >> data.dispatch_held) ||
-        version != "mission-v1" || data.robot_id.empty() || data.pause_mask > 31 ||
+        (version != "mission-v1" && version != "mission-v2") || data.robot_id.empty() ||
+        data.pause_mask > 31 ||
         (!data.goal_uuid.empty() && data.goal_uuid.find_first_not_of("0123456789abcdef") !=
                                      std::string::npos) ||
         (!data.goal_uuid.empty() && data.goal_uuid.size() != 32)) {
       return std::nullopt;
     }
-    if (!ReadTasks(in, data) || !ReadQueue(in, data) ||
+    const bool has_explicit_ownership = (version == "mission-v2");
+    if (has_explicit_ownership) {
+      if (!(in >> std::quoted(data.active_workflow_order_id) >> std::quoted(data.active_batch_id)
+            >> std::quoted(data.active_order_id) >> data.active_ownership_ambiguous)) {
+        return std::nullopt;
+      }
+    } else if (!data.mission_id.empty()) {
+      MissionProfile active_profile;
+      active_profile.mission_id = data.mission_id;
+      ResolveLegacyMissionOwnership(&active_profile);
+      data.active_workflow_order_id = std::move(active_profile.workflow_order_id);
+      data.active_batch_id = std::move(active_profile.batch_id);
+      data.active_order_id = std::move(active_profile.order_id);
+      data.active_ownership_ambiguous = active_profile.ownership_ambiguous;
+    }
+    if (!ReadTasks(in, data) || !ReadQueue(in, data, has_explicit_ownership) ||
         (in >> std::ws).peek() != std::char_traits<char>::eof()) {
       return std::nullopt;
     }
@@ -130,9 +150,12 @@ class MissionRestartStore {
   static constexpr std::size_t kMaxEntries = 100000;
 
   static void Write(std::ostream& out, const MissionRestartSnapshot& data) {
-    out << "mission-v1\n" << std::quoted(data.robot_id) << ' ' << std::quoted(data.mission_id)
+    out << "mission-v2\n" << std::quoted(data.robot_id) << ' ' << std::quoted(data.mission_id)
         << ' ' << std::quoted(data.goal_uuid) << ' ' << data.pause_revision << ' '
         << data.pause_mask << ' ' << data.mission_busy << ' ' << data.dispatch_held << '\n';
+    out << std::quoted(data.active_workflow_order_id) << ' ' << std::quoted(data.active_batch_id)
+        << ' ' << std::quoted(data.active_order_id) << ' ' << data.active_ownership_ambiguous
+        << '\n';
     out << data.remote_tasks.size() << '\n';
     for (const auto& [id, task] : data.remote_tasks) {
       out << std::quoted(id) << ' ' << std::quoted(task.assigned_robot_id) << ' '
@@ -151,7 +174,9 @@ class MissionRestartStore {
       const auto& profile = entry.profile;
       out << std::quoted(profile.mission_id) << ' ' << std::quoted(profile.frame_id) << ' '
           << profile.loop << ' ' << std::quoted(entry.mission_file) << ' ' << entry.priority << ' '
-          << entry.sequence << ' ' << profile.waypoints.size() << '\n';
+          << entry.sequence << ' ' << profile.waypoints.size() << ' '
+          << std::quoted(profile.workflow_order_id) << ' ' << std::quoted(profile.batch_id) << ' '
+          << std::quoted(profile.order_id) << ' ' << profile.ownership_ambiguous << '\n';
       for (const auto& point : profile.waypoints) {
         out << point.x << ' ' << point.y << ' ' << point.yaw << '\n';
       }
@@ -202,7 +227,8 @@ class MissionRestartStore {
     return true;
   }
 
-  static bool ReadQueue(std::istream& in, MissionRestartSnapshot& data) {
+  static bool ReadQueue(
+      std::istream& in, MissionRestartSnapshot& data, const bool has_explicit_ownership) {
     std::size_t count = 0;
     if (!ReadCount(in, count)) {
       return false;
@@ -215,6 +241,14 @@ class MissionRestartStore {
             >> profile.loop >> std::quoted(entry.mission_file) >> entry.priority >> entry.sequence) ||
           profile.mission_id.empty() || !ReadCount(in, waypoints) || waypoints == 0) {
         return false;
+      }
+      if (has_explicit_ownership) {
+        if (!(in >> std::quoted(profile.workflow_order_id) >> std::quoted(profile.batch_id)
+              >> std::quoted(profile.order_id) >> profile.ownership_ambiguous)) {
+          return false;
+        }
+      } else {
+        ResolveLegacyMissionOwnership(&profile);
       }
       for (std::size_t j = 0; j < waypoints; ++j) {
         MissionWaypoint point;

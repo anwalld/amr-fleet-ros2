@@ -746,6 +746,11 @@ void MissionRunnerNode::SubmitStationTransportOrder(
       robot_tasks::BuildStationWaypointProfile(profile->mission_id, stations->pickup);
   execution.dropoff_profile =
       robot_tasks::BuildStationWaypointProfile(profile->mission_id, stations->dropoff);
+  for (auto* target_profile : {&execution.pickup_profile, &execution.dropoff_profile}) {
+    target_profile->workflow_order_id = pending_workflow_order_id_;
+    target_profile->batch_id = pending_batch_id_;
+    target_profile->order_id = pending_order_id_.empty() ? SanitizeId(request->order_id) : pending_order_id_;
+  }
   auto previous_execution = station_transport_executions_.extract(profile->mission_id);
   station_transport_executions_[profile->mission_id] = execution;
 
@@ -812,12 +817,35 @@ void MissionRunnerNode::SubmitStationOrderBatch(
     return;
   }
 
+  struct ScopedBatchOwnership {
+    std::string& batch_slot;
+    std::string& order_slot;
+    std::string prev_batch;
+    std::string prev_order;
+    ScopedBatchOwnership(
+        std::string& batch_target, std::string& order_target,
+        std::string batch_val, std::string order_val)
+        : batch_slot(batch_target),
+          order_slot(order_target),
+          prev_batch(std::move(batch_target)),
+          prev_order(std::move(order_target)) {
+      batch_slot = std::move(batch_val);
+      order_slot = std::move(order_val);
+    }
+    ~ScopedBatchOwnership() {
+      batch_slot = std::move(prev_batch);
+      order_slot = std::move(prev_order);
+    }
+  };
+
   for (const auto& item : plan.items) {
     if (!item.accepted) {
       response->rejected_order_ids.push_back(item.reject_order_id);
       response->rejected_messages.push_back(item.reject_message);
       continue;
     }
+    const ScopedBatchOwnership batch_scope(
+        pending_batch_id_, pending_order_id_, plan_request.batch_id, item.order_id);
     auto station_request =
         std::make_shared<robot_interfaces_mission::srv::SubmitStationTransportOrder::Request>();
     station_request->order_id = item.station_order_id;
@@ -869,6 +897,10 @@ void MissionRunnerNode::CancelStationOrderBatch(
   cancel_request.cancel_active = request->cancel_active;
   cancel_request.mission_active = RunnerBusy();
   cancel_request.active_mission_id = ActiveMissionId();
+  if (profile_.has_value()) {
+    cancel_request.active_batch_id = profile_->batch_id;
+    cancel_request.active_ownership_ambiguous = profile_->ownership_ambiguous;
+  }
   const auto decision = robot_tasks::PlanStationOrderBatchCancel(cancel_request);
   const auto result = CommitMissionCancellation(decision.remaining_queue,
       decision.active_cancel_requested, "station order batch cancellation requested for " + batch_id, decision.release_mission_ids);
@@ -956,8 +988,15 @@ void MissionRunnerNode::SubmitStationSequenceTask(
     }
   }
 
-  const auto queued_missions = robot_tasks::BuildStationSequenceQueuedMissions(
+  auto queued_missions = robot_tasks::BuildStationSequenceQueuedMissions(
       *profiles, request->priority, 0);
+  const auto sequence_order_id = SanitizeId(request->order_id);
+  for (auto& queued : queued_missions) {
+    if (queued.profile.workflow_order_id.empty()) {
+      queued.profile.workflow_order_id =
+          !pending_workflow_order_id_.empty() ? pending_workflow_order_id_ : sequence_order_id;
+    }
+  }
   const auto admission = AdmitQueuedMissions(
       queued_missions, request->start_if_idle, request->preempt_current,
       "preempting active mission for station sequence " + SanitizeId(request->order_id),

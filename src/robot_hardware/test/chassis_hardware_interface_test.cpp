@@ -1,3 +1,6 @@
+#include <chrono>
+#include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -109,6 +112,8 @@ INSTANTIATE_TEST_SUITE_P(
         std::pair<std::string, std::string>{"left_direction_sign", "not-an-int"},
         std::pair<std::string, std::string>{"right_direction_sign", "2"},
         std::pair<std::string, std::string>{"left_direction_sign", "-1"},
+        std::pair<std::string, std::string>{"io_timeout_ms", "0"},
+        std::pair<std::string, std::string>{"odom_fault_timeout_ms", "100"},
         std::pair<std::string, std::string>{"calibration_profile", ""}));
 
 class UnsupportedChassisTypeTest
@@ -141,6 +146,117 @@ TEST_F(ChassisHardwareInterfaceTest, OnInit_ReversedWheelJointOrder_ReturnsError
   std::swap(params.hardware_info.joints[0], params.hardware_info.joints[1]);
 
   EXPECT_EQ(hardware.on_init(params), hardware_interface::CallbackReturn::ERROR);
+}
+
+class ScriptedHardwareBackend final : public ChassisBackend {
+ public:
+  explicit ScriptedHardwareBackend(std::deque<std::string> reads) : reads_(std::move(reads)) {}
+
+  std::string Name() const override { return "scripted"; }
+  bool Open(std::string*) override {
+    open_ = true;
+    return true;
+  }
+  void Close() override { open_ = false; }
+  bool IsOpen() const override { return open_; }
+  bool WriteCommand(const ChassisCommand&, std::string*) override { return open_; }
+  std::optional<std::string> Read(std::string*) override {
+    if (reads_.empty()) {
+      return std::nullopt;
+    }
+    auto next = reads_.front();
+    reads_.pop_front();
+    return next;
+  }
+
+ private:
+  bool open_ = false;
+  std::deque<std::string> reads_;
+};
+
+TEST_F(ChassisHardwareInterfaceTest, Read_TimeoutFreezesPositionAndPersistentLossRequiresReactivation) {
+  ChassisHardwareInterface hardware;
+  ASSERT_EQ(hardware.on_init(MakeParams("diff_drive")), hardware_interface::CallbackReturn::SUCCESS);
+
+  auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
+  ChassisSystemAdapterConfig config;
+  config.odom_timeout_ms = 500;
+  config.odom_fault_timeout_ms = 2000;
+  auto backend = std::make_unique<ScriptedHardwareBackend>(std::deque<std::string>{
+      "ODOM 0 0 0 1.0 0.0 24.0\n",
+      "ODOM 0.02 0 0 1.0 0.0 24.0\n",
+      "STATE running 24.0\n",
+      "ODOM 0.1 0 0 1.0 0.0 24.0\n",
+      "ODOM 0.12 0 0 1.0 0.0 24.0\n",
+      "",
+      "ODOM 0.2 0 0 1.0 0.0 24.0\n",
+      "ODOM 0.22 0 0 1.0 0.0 24.0\n",
+      "ODOM 0.24 0 0 1.0 0.0 24.0\n",
+  });
+  auto adapter = std::make_unique<ChassisSystemAdapter>(
+      std::move(backend), config, [&now]() { return now; });
+  ASSERT_TRUE(adapter->Open(nullptr));
+  hardware.SetAdapterForTesting(std::move(adapter));
+
+  auto states = hardware.export_state_interfaces();
+  ASSERT_EQ(states.size(), 4U);
+  const auto left_pos = [&states]() { return states[0].get_optional().value(); };
+  const auto left_vel = [&states]() { return states[1].get_optional().value(); };
+
+  const rclcpp::Time t(0, 0, RCL_STEADY_TIME);
+  const rclcpp::Duration dt = rclcpp::Duration::from_seconds(0.02);
+
+  // First frame: no integration yet.
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  EXPECT_DOUBLE_EQ(left_pos(), 0.0);
+
+  // Second frame: integrates normally.
+  now += std::chrono::milliseconds(20);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  const double pos_after_move = left_pos();
+  EXPECT_GT(pos_after_move, 0.0);
+  EXPECT_GT(left_vel(), 0.0);
+
+  // Transient timeout (> 500 ms) with STATE only: freezes position and zeroes velocity, returns OK.
+  now += std::chrono::milliseconds(600);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  EXPECT_DOUBLE_EQ(left_pos(), pos_after_move);
+  EXPECT_DOUBLE_EQ(left_vel(), 0.0);
+
+  // Transient recovery within 2000 ms: first frame resets baseline, next frame integrates.
+  now += std::chrono::milliseconds(200);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  EXPECT_DOUBLE_EQ(left_pos(), pos_after_move);
+
+  now += std::chrono::milliseconds(20);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  const double pos_after_recovery = left_pos();
+  EXPECT_GT(pos_after_recovery, pos_after_move);
+
+  // Persistent loss (> 2000 ms): returns ERROR and freezes wheel position.
+  now += std::chrono::milliseconds(2100);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::ERROR);
+  EXPECT_DOUBLE_EQ(left_pos(), pos_after_recovery);
+  EXPECT_DOUBLE_EQ(left_vel(), 0.0);
+
+  // Even when ODOM arrives again, latched fault keeps returning ERROR.
+  now += std::chrono::milliseconds(20);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::ERROR);
+  EXPECT_DOUBLE_EQ(left_pos(), pos_after_recovery);
+
+  // Reactivation clears fault and resumes integration after baseline frame.
+  EXPECT_EQ(
+      hardware.on_deactivate(rclcpp_lifecycle::State()),
+      hardware_interface::CallbackReturn::SUCCESS);
+  EXPECT_EQ(
+      hardware.on_activate(rclcpp_lifecycle::State()),
+      hardware_interface::CallbackReturn::SUCCESS);
+  now += std::chrono::milliseconds(20);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  EXPECT_DOUBLE_EQ(left_pos(), pos_after_recovery);
+  now += std::chrono::milliseconds(20);
+  EXPECT_EQ(hardware.read(t, dt), hardware_interface::return_type::OK);
+  EXPECT_GT(left_pos(), pos_after_recovery);
 }
 
 }  // namespace

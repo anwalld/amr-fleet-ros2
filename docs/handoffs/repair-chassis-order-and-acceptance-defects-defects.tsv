@@ -1,0 +1,3 @@
+defect	round	outcome	evidence	introduced_defect
+2.3-admit-self-conflict	1	fixed	AdmitQueuedMissions changed to check RunnerBusy+mission_queue_ only; robot_tasks 548/548 and targeted 7/7 acceptance cases PASS	
+2.1-driver-startup-latch	1	fixed	Added latch_fault_before_first_odom=false for long-lived ChassisDriverNode while keeping true for ros2_control; robot_hardware 75/75 and ops:udp_chassis (udp_sim_acceptance.sh odom_x=0.9906) PASS	

@@ -139,6 +139,87 @@ TEST(ChassisPacketTest, MickBinaryPacketStream_BadChecksum_CountsInvalidFrame) {
   EXPECT_EQ(stream.InvalidFrameCount(), 1U);
 }
 
+TEST(ChassisPacketTest, ParseCommandLine_RejectsCorruptOptionalAndTrailingTokens) {
+  EXPECT_FALSE(ParseCommandLine("CMD 0 2 x").has_value());
+  EXPECT_FALSE(ParseCommandLine("CMD 0 2 3 4").has_value());
+  EXPECT_FALSE(ParseCommandLine("CMD 0 2 3x").has_value());
+  EXPECT_FALSE(ParseCommandLine("CMD 0 2 nan").has_value());
+
+  const auto two_field = ParseCommandLine("CMD 0 2   \r");
+  ASSERT_TRUE(two_field.has_value());
+  EXPECT_DOUBLE_EQ(two_field->linear_x_mps, 0.0);
+  EXPECT_DOUBLE_EQ(two_field->linear_y_mps, 0.0);
+  EXPECT_DOUBLE_EQ(two_field->angular_z_radps, 2.0);
+
+  const auto three_field = ParseCommandLine("CMD 0 2 3  \t\r");
+  ASSERT_TRUE(three_field.has_value());
+  EXPECT_DOUBLE_EQ(three_field->linear_x_mps, 0.0);
+  EXPECT_DOUBLE_EQ(three_field->linear_y_mps, 2.0);
+  EXPECT_DOUBLE_EQ(three_field->angular_z_radps, 3.0);
+}
+
+TEST(ChassisPacketTest, ParsePacketLine_RejectsCorruptOptionalVoltageAndTrailingTokens) {
+  EXPECT_FALSE(ParsePacketLine("ODOM 0 0 0 0 0 x").has_value());
+  EXPECT_FALSE(ParsePacketLine("ODOM 0 0 0 0 0 24.0 extra").has_value());
+  EXPECT_FALSE(ParsePacketLine("STATE ok x").has_value());
+  EXPECT_FALSE(ParsePacketLine("STATE ok 24.0 extra").has_value());
+
+  const auto odom_no_voltage = ParsePacketLine("ODOM 1 2 0.1 0.3 0.0   \r");
+  ASSERT_TRUE(odom_no_voltage.has_value());
+  EXPECT_EQ(odom_no_voltage->kind, ChassisPacketKind::kOdometry);
+  EXPECT_FALSE(odom_no_voltage->odometry.battery_voltage.has_value());
+
+  const auto state_no_voltage = ParsePacketLine("STATE running   ");
+  ASSERT_TRUE(state_no_voltage.has_value());
+  EXPECT_EQ(state_no_voltage->kind, ChassisPacketKind::kState);
+  EXPECT_FALSE(state_no_voltage->state.battery_voltage.has_value());
+}
+
+TEST(ChassisPacketTest, MickBinaryPacketStream_SplitHeaderAfterNoise_RecoversAtEverySplitPoint) {
+  std::vector<uint8_t> payload(12, 0);
+  payload[6] = 0x03;
+  payload[7] = 0xe8;  // linear_x = 1.0 m/s
+  const auto frame1 = EncodeMickBinaryFrame(0xa1, payload);
+  const auto frame2 = EncodeMickBinaryFrame(0xa2, {0x00, 0x09, 0x60});
+
+  std::vector<uint8_t> noise{0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+  std::vector<uint8_t> stream_bytes = noise;
+  stream_bytes.insert(stream_bytes.end(), frame1.begin(), frame1.end());
+  stream_bytes.insert(stream_bytes.end(), frame2.begin(), frame2.end());
+
+  // Explicitly test every split point including right after the 0xae byte following 6 noise bytes.
+  for (std::size_t split = 0; split <= stream_bytes.size(); ++split) {
+    MickBinaryPacketStream stream;
+    std::vector<ChassisPacket> drained;
+    if (split > 0) {
+      stream.Append(reinterpret_cast<const char*>(stream_bytes.data()), split);
+      auto first = stream.DrainPackets();
+      drained.insert(drained.end(), first.begin(), first.end());
+    }
+    if (split < stream_bytes.size()) {
+      stream.Append(
+          reinterpret_cast<const char*>(stream_bytes.data() + split),
+          stream_bytes.size() - split);
+      auto second = stream.DrainPackets();
+      drained.insert(drained.end(), second.begin(), second.end());
+    }
+    ASSERT_EQ(drained.size(), 2U) << "split=" << split;
+    EXPECT_EQ(drained[0].kind, ChassisPacketKind::kOdometry) << "split=" << split;
+    EXPECT_NEAR(drained[0].odometry.linear_x_mps, 1.0, 1e-6) << "split=" << split;
+    EXPECT_EQ(drained[1].kind, ChassisPacketKind::kState) << "split=" << split;
+    EXPECT_EQ(stream.InvalidFrameCount(), 0U) << "split=" << split;
+  }
+}
+
+TEST(ChassisPacketTest, MickBinaryPacketStream_Overflow_ClearsAndMarksOverflowed) {
+  MickBinaryPacketStream stream(8);
+  const std::string bytes(10, '\x55');
+  stream.Append(bytes);
+
+  EXPECT_TRUE(stream.Overflowed());
+  EXPECT_TRUE(stream.DrainPackets().empty());
+}
+
 TEST(ChassisKinematicsTest, IntegratePlanarMotion_HolonomicCommand_UsesBodyYVelocity) {
   ChassisCommand command;
   command.linear_x_mps = 1.0;

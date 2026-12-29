@@ -262,6 +262,9 @@ void ChassisSystemAdapter::ApplyPacket(
   if (packet.kind == ChassisPacketKind::kOdometry) {
     ++state_.packet_sequence;
     state_.connected = true;
+    // A delayed read may already contain fresh odometry. Check the old baseline
+    // before replacing it, even if no intervening read observed the timeout.
+    EvaluateOdometryFreshness(now, false, nullptr);
     if (odom_fault_latched_) {
       return;
     }

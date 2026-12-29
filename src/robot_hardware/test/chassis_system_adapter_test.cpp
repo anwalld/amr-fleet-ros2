@@ -337,6 +337,64 @@ TEST(ChassisSystemAdapterTest, Read_OdometryTimeoutAndStateOnly_FreezesWheelSpee
   EXPECT_GT(state.wheel_speeds.rpm[0], 0.0);
 }
 
+TEST(ChassisSystemAdapterTest, Read_GapBeforeFreshBatch_DoesNotBackfillOrBypassLatch) {
+  const std::string odom = "ODOM 1 0 0 1 0\n";
+  for (const int gap_ms : {500, 501, 2000, 2001}) {
+    SCOPED_TRACE(gap_ms);
+    auto now = std::chrono::steady_clock::time_point{};
+    auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{
+        "ODOM 0 0 0 1 0\n", odom + odom, odom, odom});
+    ChassisSystemAdapter adapter(std::move(backend), {}, [&now]() { return now; });
+    ASSERT_TRUE(adapter.Open(nullptr));
+    ChassisSystemState state;
+    ASSERT_TRUE(adapter.Read(0.02, &state, nullptr));
+
+    // No intervening read to set odom_timed_out before the new batch arrives.
+    now += std::chrono::milliseconds(gap_ms);
+    const bool ok = adapter.Read(gap_ms / 1000.0, &state, nullptr);
+    EXPECT_EQ(state.odom_integrable, gap_ms <= 500);
+    EXPECT_EQ(state.odom_fault_latched, gap_ms > 2000);
+    if (gap_ms > 2000) {
+      EXPECT_FALSE(ok);
+      EXPECT_FALSE(state.odom_valid);
+      EXPECT_EQ(state.odom_packet_sequence, 1U);
+      EXPECT_DOUBLE_EQ(state.x_m, 0.0);
+      EXPECT_DOUBLE_EQ(state.wheel_speeds.rpm[0], 0.0);
+      now += std::chrono::milliseconds(20);
+      EXPECT_FALSE(adapter.Read(0.02, &state, nullptr));
+      adapter.Reactivate();
+    } else {
+      EXPECT_TRUE(ok);
+      EXPECT_TRUE(state.odom_valid);
+      EXPECT_EQ(state.odom_packet_sequence, 3U);
+      EXPECT_DOUBLE_EQ(state.x_m, 1.0);
+    }
+    now += std::chrono::milliseconds(20);
+    ASSERT_TRUE(adapter.Read(0.02, &state, nullptr));
+    EXPECT_TRUE(state.odom_valid);
+    EXPECT_EQ(state.odom_integrable, gap_ms <= 2000);
+  }
+}
+
+TEST(ChassisSystemAdapterTest, Read_LateFirstPacket_RespectsStartupLatchPolicy) {
+  for (const bool latch : {false, true}) {
+    SCOPED_TRACE(latch);
+    auto now = std::chrono::steady_clock::time_point{};
+    auto backend = std::make_unique<ScriptedBackend>(
+        std::deque<std::string>{"ODOM 0 0 0 1 0\n"});
+    ChassisSystemAdapterConfig config;
+    config.latch_fault_before_first_odom = latch;
+    ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+    ASSERT_TRUE(adapter.Open(nullptr));
+    ChassisSystemState state;
+    now += std::chrono::milliseconds(2001);
+    EXPECT_EQ(adapter.Read(2.001, &state, nullptr), !latch);
+    EXPECT_EQ(state.odom_fault_latched, latch);
+    EXPECT_EQ(state.odom_valid, !latch);
+    EXPECT_FALSE(state.odom_integrable);
+  }
+}
+
 TEST(ChassisSystemAdapterTest, Read_PersistentOdometryLoss_LatchesFaultUntilReactivated) {
   auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
   auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{

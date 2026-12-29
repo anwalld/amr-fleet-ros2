@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change repair-chassis-order-and-acceptance-defects. Update Purpose after archive.
+共同夜跑通过源码清单核对实际参测文件与冻结快照是否一致。验收报告记录清单缺失或校验失败的原因，便于追溯每轮测试对应的源码版本。
 
 ## Requirements
 

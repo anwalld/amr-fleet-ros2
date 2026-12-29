@@ -1,2 +1,2 @@
 defect	round	outcome	evidence	introduced_defect
-odom-read-gap	1	fixed	openspec/changes/fix-odometry-gap-on-read-resume/verification.md (43/43 tests, 8/8 probes)	
+odom-read-gap	1	fixed	openspec/changes/archive/2026-12-30-fix-odometry-gap-on-read-resume/verification.md (43/43 tests, 8/8 probes)	""

@@ -13,6 +13,8 @@ struct WorkflowActiveMission {
   bool active = false;
   bool paused = false;
   std::string mission_id;
+  std::string workflow_order_id;
+  bool ownership_ambiguous = false;
 };
 
 struct WorkflowCancelRequest {

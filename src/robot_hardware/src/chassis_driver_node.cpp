@@ -51,6 +51,7 @@ class ChassisDriverNode final : public rclcpp::Node {
     wheel_base_m_ = declare_parameter<double>("wheel_base_m", 0.42);
     track_width_m_ = declare_parameter<double>("track_width_m", 0.43);
     io_timeout_ms_ = declare_parameter<int>("io_timeout_ms", 500);
+    odom_fault_timeout_ms_ = declare_parameter<int>("odom_fault_timeout_ms", 2000);
 
     robot_hardware::ChassisSystemAdapterConfig adapter_config;
     adapter_config.calibration_profile =
@@ -69,6 +70,9 @@ class ChassisDriverNode final : public rclcpp::Node {
     adapter_config.right_direction_sign =
         declare_parameter<int>("right_direction_sign", 1);
     adapter_config.fallback_battery_voltage = battery_voltage_;
+    adapter_config.odom_timeout_ms = io_timeout_ms_;
+    adapter_config.odom_fault_timeout_ms = odom_fault_timeout_ms_;
+    adapter_config.latch_fault_before_first_odom = false;
     std::string calibration_error;
     if (!robot_hardware::ValidateChassisSystemAdapterConfig(
             adapter_config, &calibration_error)) {
@@ -242,6 +246,10 @@ class ChassisDriverNode final : public rclcpp::Node {
   }
 
   void IntegrateWheelOdometry(const double dt) {
+    if (!system_state_.odom_integrable) {
+      wheel_odom_command_ = robot_hardware::ChassisCommand{};
+      return;
+    }
     wheel_odom_command_ = robot_hardware::EstimateCommandFromWheelSpeeds(
         system_state_.wheel_speeds, kinematics_model_, wheel_diameter_m_, wheel_base_m_,
         track_width_m_);
@@ -253,6 +261,9 @@ class ChassisDriverNode final : public rclcpp::Node {
   }
 
   void PublishOdometry(const rclcpp::Time& stamp) {
+    if (!system_state_.odom_valid) {
+      return;
+    }
     nav_msgs::msg::Odometry wheel_odom;
     wheel_odom.header.stamp = stamp;
     wheel_odom.header.frame_id = "odom";
@@ -322,17 +333,25 @@ class ChassisDriverNode final : public rclcpp::Node {
     state.battery_voltage = system_state_.battery_voltage;
     state.linear_velocity = system_state_.linear_x_mps;
     state.angular_velocity = system_state_.angular_z_radps;
+    std::string odom_health_suffix;
+    if (system_state_.odom_fault_latched) {
+      odom_health_suffix = ":odom_fault";
+    } else if (system_state_.odom_timed_out) {
+      odom_health_suffix = ":odom_timeout";
+    }
     state.status = backend_open_ ? system_state_.hardware_status + ":" + mode_ + ":wheels_rpm=" +
                                        std::to_string(system_state_.wheel_speeds.rpm[0]) + "," +
                                        std::to_string(system_state_.wheel_speeds.rpm[1]) + "," +
                                        std::to_string(system_state_.wheel_speeds.rpm[2]) + "," +
-                                       std::to_string(system_state_.wheel_speeds.rpm[3])
+                                       std::to_string(system_state_.wheel_speeds.rpm[3]) +
+                                       odom_health_suffix
                                  : "backend_unavailable:" + mode_;
     state_pub_->publish(state);
   }
 
   void ResetOdometry() {
     chassis_adapter_->ResetOdometry();
+    chassis_adapter_->Reactivate();
     system_state_ = chassis_adapter_->State();
     wheel_x_ = 0.0;
     wheel_y_ = 0.0;
@@ -350,6 +369,7 @@ class ChassisDriverNode final : public rclcpp::Node {
   std::string odom_topic_;
   std::string imu_source_;
   int io_timeout_ms_;
+  int odom_fault_timeout_ms_;
   bool publish_tf_;
   bool publish_odom_;
   bool publish_synthetic_imu_ = false;

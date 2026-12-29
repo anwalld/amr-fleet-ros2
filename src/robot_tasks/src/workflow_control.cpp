@@ -8,7 +8,14 @@ namespace {
 
 bool ActiveMissionBelongsToWorkflow(
     const WorkflowActiveMission& active, const std::string& order_id) {
-  return active.active && MissionBelongsToWorkflowOrder(active.mission_id, order_id);
+  if (!active.active || active.ownership_ambiguous) {
+    return false;
+  }
+  MissionProfile profile;
+  profile.mission_id = active.mission_id;
+  profile.workflow_order_id = active.workflow_order_id;
+  profile.ownership_ambiguous = active.ownership_ambiguous;
+  return MissionBelongsToWorkflowOrder(profile, order_id);
 }
 
 }  // namespace
@@ -100,7 +107,7 @@ WorkflowStatusSnapshot BuildWorkflowStatusSnapshot(const WorkflowStatusRequest& 
   std::unordered_set<std::string> finished_steps;
 
   for (const auto& mission : request.queue) {
-    if (MissionBelongsToWorkflowOrder(mission.profile.mission_id, request.order_id)) {
+    if (MissionBelongsToWorkflowOrder(mission.profile, request.order_id)) {
       snapshot.queued_mission_ids.push_back(mission.profile.mission_id);
       all_steps.insert(mission.profile.mission_id);
     }

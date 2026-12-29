@@ -480,12 +480,15 @@ class RestApiGatewayTests(unittest.TestCase):
             )
             self.assertEqual(conflict_status, 409)
 
-        # Verify atomic write left no .tmp files and persisted valid JSON
-        self.assertTrue(self.idem_path.is_file())
+        # Verify SQLite persistence left no temp files and stored the key with request_hash
+        db_path = self.server.idempotency_store.db_path
+        self.assertIsNotNone(db_path)
+        self.assertTrue(db_path.is_file())
         self.assertEqual(list(self.tmp.glob("*.tmp")), [])
-        stored = json.loads(self.idem_path.read_text(encoding="utf-8"))
-        self.assertIn("/api/business_orders:k-sf", stored)
-        self.assertIn("request_hash", stored["/api/business_orders:k-sf"])
+        self.assertEqual(list(self.tmp.glob("*.migrating")), [])
+        stored_record = self.server.idempotency_store.get("/api/business_orders:k-sf")
+        self.assertIsNotNone(stored_record)
+        self.assertIn("request_hash", stored_record)
 
     def test_5xx_and_timeout_not_cached_and_business_false_returns_200(self):
         # 1. Timeout -> 504, not cached
@@ -531,6 +534,171 @@ class RestApiGatewayTests(unittest.TestCase):
         resp = conn.getresponse()
         self.assertEqual(resp.status, 413)
         conn.close()
+
+    def test_restart_replay_memory_mode_and_persistence_failure_handling(self):
+        import sqlite3
+
+        # 1. Restart replay from SQLite
+        db_file = self.tmp / "restart_idem.sqlite3"
+        payload = {"business_order_id": "bo-restart", "business_type": "campus_mail"}
+        body = json.dumps(payload).encode("utf-8")
+
+        def ok_service(service_name, service_type, request, timeout_sec=30):
+            return {
+                "ok": True,
+                "timed_out": False,
+                "returncode": 0,
+                "stdout": "accepted=True, message='ok', mission_ids=['m-r1'], queue_size=1",
+                "stderr": "",
+            }
+
+        def post_to(port, path, raw_body, headers):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", path, body=raw_body, headers={"Content-Type": "application/json", **headers})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            st = resp.status
+            conn.close()
+            return st, data
+
+        srv1 = rest_api_gateway.create_server(host="127.0.0.1", port=0, idempotency_store=str(db_file))
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t1.start()
+        try:
+            with mock.patch.object(rest_api_gateway, "service_call", side_effect=ok_service):
+                st1, d1 = post_to(srv1.server_address[1], "/api/business_orders", body, {"Idempotency-Key": "k-r1"})
+                self.assertEqual(st1, 200)
+                self.assertTrue(d1["success"])
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+            t1.join(timeout=2)
+
+        srv2 = rest_api_gateway.create_server(host="127.0.0.1", port=0, idempotency_store=str(db_file))
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            with mock.patch.object(rest_api_gateway, "service_call", side_effect=AssertionError("should replay")):
+                st2, d2 = post_to(srv2.server_address[1], "/api/business_orders", body, {"Idempotency-Key": "k-r1"})
+                self.assertEqual(st2, 200)
+                self.assertTrue(d2.get("idempotent_replay"))
+                st_conflict, _ = post_to(
+                    srv2.server_address[1],
+                    "/api/business_orders",
+                    json.dumps({"business_order_id": "bo-other", "business_type": "campus_mail"}).encode("utf-8"),
+                    {"Idempotency-Key": "k-r1"},
+                )
+                self.assertEqual(st_conflict, 409)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            t2.join(timeout=2)
+
+        # 2. In-memory mode when store path is empty
+        mem_srv = rest_api_gateway.create_server(host="127.0.0.1", port=0, idempotency_store="")
+        tm = threading.Thread(target=mem_srv.serve_forever, daemon=True)
+        tm.start()
+        try:
+            self.assertIsNone(mem_srv.idempotency_store.db_path)
+            with mock.patch.object(rest_api_gateway, "service_call", side_effect=ok_service):
+                st_m1, _ = post_to(mem_srv.server_address[1], "/api/business_orders", body, {"Idempotency-Key": "k-mem"})
+                self.assertEqual(st_m1, 200)
+            with mock.patch.object(rest_api_gateway, "service_call", side_effect=AssertionError("should replay")):
+                st_m2, d_m2 = post_to(mem_srv.server_address[1], "/api/business_orders", body, {"Idempotency-Key": "k-mem"})
+                self.assertEqual(st_m2, 200)
+                self.assertTrue(d_m2.get("idempotent_replay"))
+        finally:
+            mem_srv.shutdown()
+            mem_srv.server_close()
+            tm.join(timeout=2)
+
+        # 3. Persistence commit failure reports 500 to caller and waiters without re-invoking service
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def slow_service(service_name, service_type, request, timeout_sec=30):
+            nonlocal calls
+            if service_name == "/v2/submit_order":
+                calls += 1
+                started.set()
+                release.wait(timeout=5)
+                return ok_service(service_name, service_type, request, timeout_sec)
+            return {"ok": True, "timed_out": False, "returncode": 0, "stdout": "", "stderr": ""}
+
+        waiter_results = []
+
+        def run_req():
+            waiter_results.append(self.post("/api/business_orders", body, {"Idempotency-Key": "k-fail-persist"}))
+
+        with mock.patch.object(rest_api_gateway, "service_call", side_effect=slow_service), \
+             mock.patch.object(
+                 self.server.idempotency_store, "put",
+                 side_effect=sqlite3.OperationalError("disk full"),
+             ):
+            th1 = threading.Thread(target=run_req)
+            th2 = threading.Thread(target=run_req)
+            th1.start()
+            self.assertTrue(started.wait(timeout=3))
+            th2.start()
+            time.sleep(0.05)
+            release.set()
+            th1.join(timeout=5)
+            th2.join(timeout=5)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(waiter_results), 2)
+        for st_f, d_f in waiter_results:
+            self.assertEqual(st_f, 500)
+            self.assertTrue(d_f.get("persistence_failed"))
+
+    def test_legacy_json_migration_preserves_original_and_rejects_corrupt_json(self):
+        legacy_json = self.tmp / "legacy.json"
+        legacy_records = {
+            "/api/business_orders:k-1": {
+                "path": "/api/business_orders",
+                "idempotency_key": "k-1",
+                "request_hash": rest_api_gateway.request_body_hash({"business_order_id": "b1"}),
+                "status": 200,
+                "payload": {"success": True, "mission_ids": ["m1"]},
+                "stored_at": "2026-12-27T00:00:00+00:00",
+                "external_correlation_id": "c1",
+            },
+            "/api/business_orders:k-2": {
+                "path": "/api/business_orders",
+                "idempotency_key": "k-2",
+                "request_hash": rest_api_gateway.request_body_hash({"business_order_id": "b2"}),
+                "status": 200,
+                "payload": {"success": True, "mission_ids": ["m2"]},
+                "stored_at": "2026-12-27T00:00:01+00:00",
+                "external_correlation_id": "c2",
+            },
+        }
+        original_text = json.dumps(legacy_records, indent=2, sort_keys=True)
+        legacy_json.write_text(original_text, encoding="utf-8")
+
+        store = rest_api_gateway.IdempotencyStore(str(legacy_json))
+        try:
+            self.assertTrue(legacy_json.is_file())
+            self.assertEqual(legacy_json.read_text(encoding="utf-8"), original_text)
+            self.assertEqual(len(store), 2)
+            for k, expected in legacy_records.items():
+                got = store.get(k)
+                self.assertIsNotNone(got)
+                self.assertEqual(got["payload"], expected["payload"])
+                self.assertEqual(got["request_hash"], expected["request_hash"])
+        finally:
+            store.close()
+
+        # Corrupt JSON fails migration without switching or damaging original
+        bad_json = self.tmp / "corrupt.json"
+        bad_json.write_text("{not valid json", encoding="utf-8")
+        bad_db = self.tmp / "corrupt.sqlite3"
+        with self.assertRaises(Exception):
+            rest_api_gateway.migrate_json_idempotency_store(bad_json, bad_db)
+        self.assertFalse(bad_db.exists())
+        self.assertEqual(bad_json.read_text(encoding="utf-8"), "{not valid json")
+        self.assertEqual(list(self.tmp.glob("*.migrating")), [])
 
 
 class ExternalCallbackOutboxTests(unittest.TestCase):
@@ -688,6 +856,62 @@ class BridgeHardeningTests(unittest.TestCase):
             self.assertTrue((conn_dir / "robot_1.connection.json").is_file())
             self.assertEqual(list(state_dir.glob("*.tmp")), [])
             self.assertEqual(list(conn_dir.glob("*.tmp")), [])
+
+
+class DaguNightlyEvidenceManifestTests(unittest.TestCase):
+    def test_shared_rework_requires_source_manifest_and_validates_cases(self):
+        import hashlib
+        import dagu_nightly_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            out = root / "out"
+            ws.mkdir()
+            out.mkdir()
+            sample_file = ws / "a.txt"
+            sample_file.write_text("hello", encoding="utf-8")
+            good_hash = hashlib.sha256(b"hello").hexdigest()
+
+            env = {k: v for k, v in os.environ.items() if k != "ROBOT_SOURCE_MANIFEST"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(dagu_nightly_evidence, "shared_acceptance", return_value=({"ok": True}, [])), \
+                 mock.patch.object(dagu_nightly_evidence, "verify_terminal", return_value=({"ok": True}, [])), \
+                 mock.patch.object(dagu_nightly_evidence, "verify_alarm", return_value=({"ok": True}, [])), \
+                 mock.patch.object(dagu_nightly_evidence, "verify_task_control_restart", return_value=({"ok": True}, [])), \
+                 mock.patch.object(dagu_nightly_evidence, "verify_task_control_scenarios", return_value=({"ok": True}, [])):
+                # 1. Missing manifest in shared-rework MUST fail
+                res_missing = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="shared-rework")
+                self.assertIn("source_manifest", res_missing["checks"])
+                self.assertFalse(res_missing["checks"]["source_manifest"]["ok"])
+                self.assertTrue(any("缺失 source.manifest" in issue for issue in res_missing["issues"]))
+
+                # 2. Missing manifest in normal nightly mode remains optional
+                res_normal = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="nightly")
+                self.assertNotIn("source_manifest", res_normal["checks"])
+                self.assertEqual(res_normal["issues"], [])
+
+                # 3. Empty manifest fails
+                manifest = out / "source.manifest"
+                manifest.write_text("", encoding="utf-8")
+                res_empty = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="shared-rework")
+                self.assertFalse(res_empty["checks"]["source_manifest"]["ok"])
+
+                # 4. Out-of-workspace path fails
+                manifest.write_text(f"{good_hash}  ../escape.txt\n", encoding="utf-8")
+                res_escape = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="shared-rework")
+                self.assertFalse(res_escape["checks"]["source_manifest"]["ok"])
+
+                # 5. Hash mismatch fails
+                manifest.write_text(f"{'0' * 64}  a.txt\n", encoding="utf-8")
+                res_mismatch = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="shared-rework")
+                self.assertFalse(res_mismatch["checks"]["source_manifest"]["ok"])
+
+                # 6. Valid manifest passes
+                manifest.write_text(f"{good_hash}  a.txt\n", encoding="utf-8")
+                res_ok = dagu_nightly_evidence.verify_evidence(out, ws, stages=[], minutes=0, rounds=1, profile="shared-rework")
+                self.assertTrue(res_ok["checks"]["source_manifest"]["ok"])
+                self.assertEqual(res_ok["issues"], [])
 
 
 if __name__ == "__main__":

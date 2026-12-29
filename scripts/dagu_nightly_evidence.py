@@ -20,7 +20,7 @@ SAMPLING_TOLERANCE = 5
 MANIFEST_LINE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
 
 
-def find_source_manifest(output, workspace):
+def source_manifest_candidates(output, workspace):
     candidates = []
     override = os.environ.get("ROBOT_SOURCE_MANIFEST", "").strip()
     if override:
@@ -33,7 +33,11 @@ def find_source_manifest(output, workspace):
         workspace_path.parent / "control" / "source.manifest",
         workspace_path.parent / "source.manifest",
     ])
-    for candidate in candidates:
+    return candidates
+
+
+def find_source_manifest(output, workspace):
+    for candidate in source_manifest_candidates(output, workspace):
         if candidate.is_file():
             return candidate
     return None
@@ -251,6 +255,22 @@ def verify_evidence(output, workspace, stages, minutes, rounds, profile):
     manifest_path = find_source_manifest(output, workspace)
     if manifest_path is not None:
         steps.append(("source_manifest", verify_source_manifest, (manifest_path, workspace)))
+    elif profile == "shared-rework":
+        candidates = [str(p) for p in source_manifest_candidates(output, workspace)]
+        result["checks"]["source_manifest"] = {
+            "manifest": "",
+            "checked_files": 0,
+            "missing_count": 0,
+            "missing_files": [],
+            "mismatched_count": 0,
+            "mismatched_files": [],
+            "invalid_line_count": 0,
+            "candidates": candidates,
+            "ok": False,
+        }
+        result["issues"].append(
+            "shared-rework 缺失 source.manifest（已查找候选路径：" + ", ".join(candidates) + "）"
+        )
     if 5 in stages:
         steps.append(("traffic_samples", traffic_samples, (output, minutes)))
     if profile == "shared-rework":

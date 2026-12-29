@@ -195,6 +195,7 @@ if(BUILD_TESTING)
   ament_add_gtest(facility_reservation_test test/facility_reservation_test.cpp)
   target_link_libraries(facility_reservation_test robot_tasks_mission_profile)
   ament_add_gtest(mission_restart_store_test test/mission_restart_store_test.cpp)
+  target_link_libraries(mission_restart_store_test robot_tasks_mission_profile)
   target_include_directories(mission_restart_store_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   ament_target_dependencies(mission_restart_store_test

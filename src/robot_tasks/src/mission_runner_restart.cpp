@@ -391,6 +391,12 @@ bool MissionRunnerNode::PersistRestartState() {
   data.queue = mission_queue_;
   data.paused_workflows = paused_workflow_orders_;
   data.mission_id = checkpoint_dispatch_id_.empty() ? ActiveMissionId() : checkpoint_dispatch_id_;
+  if (profile_.has_value()) {
+    data.active_workflow_order_id = profile_->workflow_order_id;
+    data.active_batch_id = profile_->batch_id;
+    data.active_order_id = profile_->order_id;
+    data.active_ownership_ambiguous = profile_->ownership_ambiguous;
+  }
   data.goal_uuid = current_goal_handle_ ? ToGoalHex(current_goal_handle_->get_goal_id()) : "";
   data.pause_revision = managed_pause_revision_;
   for (unsigned index = 0; index < static_cast<unsigned>(robot_tasks::PauseSource::kCount);
@@ -515,6 +521,9 @@ void MissionRunnerNode::ReportRestartState(std_srvs::srv::Trigger::Response& res
   for (const auto& queued : recovered_state_->queue) {
     out << "\nqueued=" << std::quoted(queued.profile.mission_id) << ' '
         << queued.priority << ' ' << queued.sequence << ' ' << queued.profile.waypoints.size();
+    if (queued.profile.ownership_ambiguous) {
+      out << " ownership_ambiguous=1";
+    }
   }
   for (const auto& workflow : recovered_state_->paused_workflows) {
     out << "\npaused_workflow=" << std::quoted(workflow);

@@ -23,7 +23,9 @@ void MissionRunnerNode::CancelWorkflow(
       robot_tasks::WorkflowCancelRequest{
           order_id, request->cancel_active, mission_queue_,
           robot_tasks::WorkflowActiveMission{
-              RunnerBusy(), paused_.paused(), ActiveMissionId()}});
+              RunnerBusy(), paused_.paused(), ActiveMissionId(),
+              profile_.has_value() ? profile_->workflow_order_id : "",
+              profile_.has_value() ? profile_->ownership_ambiguous : false}});
   const auto result = CommitMissionCancellation(decision.remaining_queue,
       decision.active_cancel_requested, "workflow cancellation requested for " + order_id, decision.canceled_mission_ids);
   if (!result) {
@@ -58,7 +60,9 @@ void MissionRunnerNode::PauseWorkflow(
       robot_tasks::WorkflowPauseRequest{
           order_id, request->pause_active, mission_queue_, paused_workflow_orders_,
           robot_tasks::WorkflowActiveMission{
-              RunnerBusy(), paused_.paused(), ActiveMissionId()}});
+              RunnerBusy(), paused_.paused(), ActiveMissionId(),
+              profile_.has_value() ? profile_->workflow_order_id : "",
+              profile_.has_value() ? profile_->ownership_ambiguous : false}});
   auto previous_workflows = paused_workflow_orders_;
   const auto previous_pause = paused_;
   paused_workflow_orders_ = decision.paused_order_ids;
@@ -114,7 +118,9 @@ void MissionRunnerNode::ResumeWorkflow(
       robot_tasks::WorkflowResumeRequest{
           order_id, request->resume_active, mission_queue_, paused_workflow_orders_,
           robot_tasks::WorkflowActiveMission{
-              RunnerBusy(), paused_.Has(robot_tasks::PauseSource::kWorkflow), ActiveMissionId()}});
+              RunnerBusy(), paused_.Has(robot_tasks::PauseSource::kWorkflow), ActiveMissionId(),
+              profile_.has_value() ? profile_->workflow_order_id : "",
+              profile_.has_value() ? profile_->ownership_ambiguous : false}});
   auto previous_workflows = paused_workflow_orders_;
   const auto previous_pause = paused_;
   paused_workflow_orders_ = decision.paused_order_ids;
@@ -169,7 +175,9 @@ void MissionRunnerNode::GetWorkflowStatus(
       robot_tasks::WorkflowStatusRequest{
           order_id, mission_queue_,
           robot_tasks::WorkflowActiveMission{
-              RunnerBusy(), paused_.paused(), ActiveMissionId()},
+              RunnerBusy(), paused_.paused(), ActiveMissionId(),
+              profile_.has_value() ? profile_->workflow_order_id : "",
+              profile_.has_value() ? profile_->ownership_ambiguous : false},
           paused_workflow_orders_, mission_events_, current_state_});
   response->queued_mission_ids = snapshot.queued_mission_ids;
   response->running_mission_id = snapshot.running_mission_id;
@@ -451,6 +459,18 @@ void MissionRunnerNode::SubmitScenarioWorkflow(
     response->queue_size = static_cast<int>(mission_queue_.size());
     return;
   }
+
+  struct ScopedWorkflowOrder {
+    std::string& slot;
+    std::string previous;
+    ScopedWorkflowOrder(std::string& target, std::string value)
+        : slot(target), previous(std::move(target)) {
+      slot = std::move(value);
+    }
+    ~ScopedWorkflowOrder() { slot = std::move(previous); }
+  };
+  const ScopedWorkflowOrder workflow_scope(
+      pending_workflow_order_id_, SanitizeId(request->order_id));
 
   for (std::size_t index = 0; index < decision.steps.size(); ++index) {
     const auto& step = decision.steps[index];

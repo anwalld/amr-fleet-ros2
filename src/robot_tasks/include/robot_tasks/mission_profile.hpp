@@ -18,6 +18,10 @@ struct MissionProfile {
   std::string frame_id = "map";
   bool loop = false;
   std::vector<MissionWaypoint> waypoints;
+  std::string workflow_order_id;
+  std::string batch_id;
+  std::string order_id;
+  bool ownership_ambiguous = false;
 };
 
 std::optional<MissionProfile> LoadMissionProfile(const std::filesystem::path& path);

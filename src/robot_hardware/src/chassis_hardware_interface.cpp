@@ -95,8 +95,14 @@ hardware_interface::CallbackReturn ChassisHardwareInterface::on_configure(
 hardware_interface::CallbackReturn ChassisHardwareInterface::on_activate(
     const rclcpp_lifecycle::State&) {
   wheel_command_radps_ = {0.0, 0.0};
+  wheel_velocity_radps_ = {0.0, 0.0};
   if (adapter_) {
     std::string error;
+    if (!adapter_->IsOpen() && !adapter_->Open(&error)) {
+      RCLCPP_ERROR(rclcpp::get_logger("ChassisHardwareInterface"), "%s", error.c_str());
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+    adapter_->Reactivate();
     adapter_->Write(ChassisCommand{}, &error);
   }
   return hardware_interface::CallbackReturn::SUCCESS;
@@ -151,6 +157,12 @@ hardware_interface::return_type ChassisHardwareInterface::read(
         error.c_str());
   }
   UpdateWheelStates(state, period_seconds);
+  if (state.odom_fault_latched) {
+    RCLCPP_ERROR(
+        rclcpp::get_logger("ChassisHardwareInterface"),
+        "chassis odometry persistent loss fault latched; reactivation required");
+    return hardware_interface::return_type::ERROR;
+  }
   return hardware_interface::return_type::OK;
 }
 
@@ -224,7 +236,10 @@ bool ChassisHardwareInterface::LoadParameters() {
   if (!load_integer_parameter(
           "left_direction_sign", 1, &adapter_config_.left_direction_sign) ||
       !load_integer_parameter(
-          "right_direction_sign", 1, &adapter_config_.right_direction_sign)) {
+          "right_direction_sign", 1, &adapter_config_.right_direction_sign) ||
+      !load_integer_parameter("io_timeout_ms", 500, &adapter_config_.odom_timeout_ms) ||
+      !load_integer_parameter(
+          "odom_fault_timeout_ms", 2000, &adapter_config_.odom_fault_timeout_ms)) {
     return false;
   }
   adapter_config_.fallback_battery_voltage =
@@ -276,8 +291,17 @@ ChassisCommand ChassisHardwareInterface::CommandFromWheelVelocityCommands() cons
       adapter_config_.wheel_base_m, adapter_config_.track_width_m);
 }
 
+void ChassisHardwareInterface::SetAdapterForTesting(
+    std::unique_ptr<ChassisSystemAdapter> adapter) {
+  adapter_ = std::move(adapter);
+}
+
 void ChassisHardwareInterface::UpdateWheelStates(
     const ChassisSystemState& state, const double period_seconds) {
+  if (!state.odom_integrable) {
+    wheel_velocity_radps_ = {0.0, 0.0};
+    return;
+  }
   wheel_velocity_radps_[0] = WheelRadPerSecondFromRpm(state.wheel_speeds.rpm[0]);
   wheel_velocity_radps_[1] = WheelRadPerSecondFromRpm(state.wheel_speeds.rpm[1]);
   wheel_position_rad_[0] += wheel_velocity_radps_[0] * period_seconds;

@@ -1096,6 +1096,9 @@ class MissionRunnerNode final : public rclcpp::Node {
   std::string last_failed_mission_id_;
   std::string last_failure_message_;
   std::string last_recovery_action_;
+  std::string pending_workflow_order_id_;
+  std::string pending_batch_id_;
+  std::string pending_order_id_;
   std::string payload_id_;
   std::string payload_state_ = "EMPTY";
   std::string payload_last_action_ = "none";

@@ -1235,7 +1235,27 @@ robot_tasks::MissionQueueAdmissionDecision MissionRunnerNode::AdmitQueuedMission
   }
   auto candidate = mission_queue_;
   auto sequence = next_queue_sequence_;
+  std::unordered_set<std::string> seen_ids;
+  if (RunnerBusy() && !ActiveMissionId().empty()) {
+    seen_ids.insert(ActiveMissionId());
+  }
+  for (const auto& existing : mission_queue_) {
+    seen_ids.insert(existing.profile.mission_id);
+  }
   for (auto mission : missions) {
+    if (!seen_ids.insert(mission.profile.mission_id).second) {
+      failure.message = "mission already active or queued: " + mission.profile.mission_id;
+      return failure;
+    }
+    if (!pending_workflow_order_id_.empty() && mission.profile.workflow_order_id.empty()) {
+      mission.profile.workflow_order_id = pending_workflow_order_id_;
+    }
+    if (!pending_batch_id_.empty() && mission.profile.batch_id.empty()) {
+      mission.profile.batch_id = pending_batch_id_;
+    }
+    if (!pending_order_id_.empty() && mission.profile.order_id.empty()) {
+      mission.profile.order_id = pending_order_id_;
+    }
     mission.sequence = sequence++;
     candidate.push_back(std::move(mission));
   }

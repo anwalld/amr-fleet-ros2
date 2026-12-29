@@ -596,4 +596,50 @@ TEST(MissionQueueTest, FindNextRunnableMissionIndex_AllPaused_ReturnsNullopt) {
   EXPECT_EQ(PausedWorkflowForMission(queue[0].profile.mission_id, paused_orders), "paused_order");
 }
 
+TEST(MissionQueueTest, WorkflowAndBatchOwnership_OverlappingNamesStayIsolated) {
+  EXPECT_FALSE(MissionBelongsToWorkflowOrder("station_order_fleet_A_step_B_step_0", "A"));
+  EXPECT_TRUE(MissionBelongsToWorkflowOrder("station_order_fleet_A_step_B_step_0", "A_step_B"));
+  EXPECT_FALSE(MissionBelongsToStationOrderBatch("station_order_batch_A_order_B_order_C", "A"));
+
+  QueuedMission batch_a = MakeQueuedMission("station_order_batch_A_order_1", 10, 0);
+  batch_a.profile.batch_id = "A";
+  batch_a.profile.order_id = "1";
+
+  QueuedMission batch_a_order_b = MakeQueuedMission("station_order_batch_A_order_B_order_C", 9, 1);
+  batch_a_order_b.profile.batch_id = "A_order_B";
+  batch_a_order_b.profile.order_id = "C";
+
+  StationOrderBatchCancelRequest req;
+  req.queue = {batch_a, batch_a_order_b};
+  req.batch_id = "A";
+  req.cancel_active = true;
+  req.mission_active = true;
+  req.active_mission_id = "station_order_batch_A_order_B_order_2";
+  req.active_batch_id = "A_order_B";
+
+  const auto dec = PlanStationOrderBatchCancel(req);
+  ASSERT_TRUE(dec.success);
+  EXPECT_FALSE(dec.active_cancel_requested);
+  EXPECT_EQ(dec.canceled_mission_ids, (std::vector<std::string>{"station_order_batch_A_order_1"}));
+  EXPECT_EQ(dec.release_mission_ids, (std::vector<std::string>{"station_order_batch_A_order_1"}));
+  ASSERT_EQ(dec.remaining_queue.size(), 1U);
+  EXPECT_EQ(dec.remaining_queue[0].profile.mission_id, "station_order_batch_A_order_B_order_C");
+}
+
+TEST(MissionQueueTest, AmbiguousLegacyOwnership_QuarantinedFromDispatchAndCancel) {
+  QueuedMission ambiguous = MakeQueuedMission("station_order_batch_A_order_B_order_C", 100, 0);
+  ResolveLegacyMissionOwnership(&ambiguous.profile);
+  EXPECT_TRUE(ambiguous.profile.ownership_ambiguous);
+
+  QueuedMission clear = MakeQueuedMission("station_order_batch_D_order_1", 1, 1);
+  ResolveLegacyMissionOwnership(&clear.profile);
+  EXPECT_FALSE(clear.profile.ownership_ambiguous);
+  EXPECT_EQ(clear.profile.batch_id, "D");
+
+  const auto dispatch = PopNextRunnableMission({ambiguous, clear}, {});
+  ASSERT_TRUE(dispatch.success);
+  ASSERT_TRUE(dispatch.mission.has_value());
+  EXPECT_EQ(dispatch.mission->profile.mission_id, "station_order_batch_D_order_1");
+}
+
 }  // namespace robot_tasks

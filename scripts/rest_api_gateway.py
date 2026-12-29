@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -133,6 +134,223 @@ def load_policy(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _init_idempotency_schema(conn):
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS idempotency_records (
+            record_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            stored_at TEXT NOT NULL,
+            external_correlation_id TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.commit()
+
+
+def _record_from_row(row):
+    return {
+        "path": row[0],
+        "idempotency_key": row[1],
+        "request_hash": row[2],
+        "status": int(row[3]),
+        "payload": json.loads(row[4]),
+        "stored_at": row[5],
+        "external_correlation_id": row[6],
+    }
+
+
+def migrate_json_idempotency_store(json_path, sqlite_path):
+    """Read-only import legacy JSON idempotency store into a new SQLite file, verifying every key.
+
+    Leaves the original JSON file untouched. On any failure, removes the temporary SQLite file
+    and raises so callers do not switch.
+    """
+    src = Path(json_path)
+    dst = Path(sqlite_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("legacy idempotency JSON root must be an object")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".migrating", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    conn = None
+    try:
+        conn = sqlite3.connect(str(tmp_path), timeout=30.0)
+        _init_idempotency_schema(conn)
+        with conn:
+            for record_key, record in raw.items():
+                if not isinstance(record_key, str) or not isinstance(record, dict):
+                    raise ValueError(f"invalid idempotency record for key {record_key!r}")
+                path_val = str(record.get("path", ""))
+                key_val = str(record.get("idempotency_key", ""))
+                hash_val = str(record.get("request_hash", ""))
+                status_val = int(record.get("status", 200))
+                payload_val = record.get("payload", {})
+                if not isinstance(payload_val, dict):
+                    raise ValueError(f"invalid payload for key {record_key!r}")
+                stored_at = str(record.get("stored_at", ""))
+                corr_id = str(record.get("external_correlation_id", ""))
+                conn.execute(
+                    """
+                    INSERT INTO idempotency_records
+                    (record_key, path, idempotency_key, request_hash, status, payload_json, stored_at, external_correlation_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record_key,
+                        path_val,
+                        key_val,
+                        hash_val,
+                        status_val,
+                        json.dumps(payload_val, sort_keys=True),
+                        stored_at,
+                        corr_id,
+                    ),
+                )
+        # Verify record count and key-by-key replay fidelity before switching.
+        count = conn.execute("SELECT COUNT(*) FROM idempotency_records").fetchone()[0]
+        if count != len(raw):
+            raise ValueError(f"migration count mismatch: expected {len(raw)}, got {count}")
+        for record_key, expected in raw.items():
+            row = conn.execute(
+                """
+                SELECT path, idempotency_key, request_hash, status, payload_json, stored_at, external_correlation_id
+                FROM idempotency_records WHERE record_key = ?
+                """,
+                (record_key,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"missing migrated key: {record_key}")
+            actual = _record_from_row(row)
+            if (
+                actual["request_hash"] != str(expected.get("request_hash", ""))
+                or actual["status"] != int(expected.get("status", 200))
+                or actual["payload"] != expected.get("payload", {})
+            ):
+                raise ValueError(f"migrated record mismatch for key: {record_key}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.close()
+        conn = None
+        os.replace(str(tmp_path), str(dst))
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(tmp_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        return count
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(str(tmp_path) + suffix)
+            if candidate.exists():
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+        raise
+
+
+class IdempotencyStore:
+    """Key-indexed SQLite idempotency store with in-memory fallback when no path is given."""
+
+    def __init__(self, store_path="", trace_callback=None):
+        self._lock = threading.Lock()
+        self._memory = {}
+        self._conn = None
+        self.db_path = None
+        self.legacy_json_path = None
+        if not store_path:
+            return
+
+        requested = Path(store_path)
+        if requested.suffix.lower() == ".json":
+            self.legacy_json_path = requested
+            db_path = requested.with_suffix(".sqlite3")
+            if requested.exists() and not db_path.exists():
+                migrate_json_idempotency_store(requested, db_path)
+        else:
+            db_path = requested
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path
+        self._conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
+        if trace_callback is not None:
+            self._conn.set_trace_callback(trace_callback)
+        _init_idempotency_schema(self._conn)
+
+    def set_trace_callback(self, callback):
+        with self._lock:
+            if self._conn is not None:
+                self._conn.set_trace_callback(callback)
+
+    def get(self, record_key, default=None):
+        with self._lock:
+            if self._conn is None:
+                return self._memory.get(record_key, default)
+            row = self._conn.execute(
+                """
+                SELECT path, idempotency_key, request_hash, status, payload_json, stored_at, external_correlation_id
+                FROM idempotency_records WHERE record_key = ?
+                """,
+                (record_key,),
+            ).fetchone()
+            if row is None:
+                return default
+            return _record_from_row(row)
+
+    def put(self, record_key, record):
+        with self._lock:
+            if self._conn is None:
+                self._memory[record_key] = record
+                return
+            payload_json = json.dumps(record.get("payload", {}), sort_keys=True)
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO idempotency_records
+                    (record_key, path, idempotency_key, request_hash, status, payload_json, stored_at, external_correlation_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record_key,
+                        str(record.get("path", "")),
+                        str(record.get("idempotency_key", "")),
+                        str(record.get("request_hash", "")),
+                        int(record.get("status", 200)),
+                        payload_json,
+                        str(record.get("stored_at", "")),
+                        str(record.get("external_correlation_id", "")),
+                    ),
+                )
+
+    def __contains__(self, record_key):
+        return self.get(record_key) is not None
+
+    def __len__(self):
+        with self._lock:
+            if self._conn is None:
+                return len(self._memory)
+            return int(self._conn.execute("SELECT COUNT(*) FROM idempotency_records").fetchone()[0])
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
 def load_json_file(path, default):
     if not path:
         return default
@@ -257,7 +475,8 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
         req_hash = request_body_hash(payload)
         with self.server.idempotency_cond:
             while record_key in self.server.idempotency_inflight:
-                if self.server.idempotency_inflight[record_key] != req_hash:
+                inflight = self.server.idempotency_inflight[record_key]
+                if inflight["hash"] != req_hash:
                     self.write_audit(
                         operator_id, role, "POST", path, True, 409,
                         "idempotency key conflict for " + key)
@@ -268,6 +487,17 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
                     })
                     return True, None
                 self.server.idempotency_cond.wait()
+                if inflight.get("error"):
+                    self.write_audit(
+                        operator_id, role, "POST", path, True, 500,
+                        inflight["error"])
+                    self.send_json(500, {
+                        "success": False,
+                        "message": inflight["error"],
+                        "idempotency_key": key,
+                        "persistence_failed": True,
+                    })
+                    return True, None
             record = self.server.idempotency_store.get(record_key)
             if record is not None:
                 stored_hash = record.get("request_hash")
@@ -290,13 +520,16 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
                     "idempotent replay for " + key)
                 self.send_json(status, response_payload)
                 return True, None
-            self.server.idempotency_inflight[record_key] = req_hash
-            return False, (record_key, key, req_hash)
+            inflight_state = {"hash": req_hash, "error": None}
+            self.server.idempotency_inflight[record_key] = inflight_state
+            return False, (record_key, key, req_hash, inflight_state)
 
     def finish_idempotent_request(self, slot, path, payload, status=None, response_payload=None):
         if slot is None:
-            return
-        record_key, key, req_hash = slot
+            return status, response_payload
+        record_key, key, req_hash, inflight_state = slot
+        final_status = status
+        final_payload = response_payload
         with self.server.idempotency_cond:
             try:
                 if status is not None and status < 500 and response_payload is not None:
@@ -309,11 +542,22 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
                         "stored_at": datetime.now(timezone.utc).isoformat(),
                         "external_correlation_id": payload.get("external_correlation_id", ""),
                     }
-                    self.server.idempotency_store[record_key] = record
-                    write_json_file(self.server.idempotency_store_path, self.server.idempotency_store)
+                    try:
+                        self.server.idempotency_store.put(record_key, record)
+                    except (sqlite3.Error, OSError) as exc:
+                        error_msg = f"idempotency persistence failed for {key}: {exc}"
+                        inflight_state["error"] = error_msg
+                        final_status = 500
+                        final_payload = {
+                            "success": False,
+                            "message": error_msg,
+                            "idempotency_key": key,
+                            "persistence_failed": True,
+                        }
             finally:
                 self.server.idempotency_inflight.pop(record_key, None)
                 self.server.idempotency_cond.notify_all()
+        return final_status, final_payload
 
     def operator_id_from(self, payload=None, query=None):
         if "X-Operator-Id" in self.headers:
@@ -613,7 +857,8 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
                     "raw_response": result["stdout"],
                 }
             finally:
-                self.finish_idempotent_request(slot, parsed.path, payload, status, response_payload)
+                status, response_payload = self.finish_idempotent_request(
+                    slot, parsed.path, payload, status, response_payload)
             self.send_json(status, response_payload)
             return
         if parsed.path == "/api/station_order_batches":
@@ -659,7 +904,8 @@ class RestGatewayHandler(BaseHTTPRequestHandler):
                     "raw_response": result["stdout"],
                 }
             finally:
-                self.finish_idempotent_request(slot, parsed.path, payload, status, response_payload)
+                status, response_payload = self.finish_idempotent_request(
+                    slot, parsed.path, payload, status, response_payload)
             self.send_json(status, response_payload)
             return
         if parsed.path == "/api/workflows/cancel":
@@ -813,10 +1059,19 @@ def create_server(host="127.0.0.1", port=18080, role_policy="", enforce_roles=Fa
     server.audit_log = audit_log
     server.audit_lock = threading.Lock()
     server.idempotency_store_path = idempotency_store
-    server.idempotency_store = load_json_file(idempotency_store, {})
+    server.idempotency_store = IdempotencyStore(idempotency_store)
     server.idempotency_cond = threading.Condition()
     server.idempotency_lock = server.idempotency_cond
     server.idempotency_inflight = {}
+    orig_close = server.server_close
+
+    def _close_with_store():
+        try:
+            server.idempotency_store.close()
+        finally:
+            orig_close()
+
+    server.server_close = _close_with_store
     return server
 
 

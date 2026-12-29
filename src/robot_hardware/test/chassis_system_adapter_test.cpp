@@ -271,4 +271,241 @@ TEST(ChassisSystemAdapterTest, Close_OpenBackend_DropsConnectionState) {
   EXPECT_FALSE(adapter.State().connected);
 }
 
+TEST(ChassisSystemAdapterTest, Read_OdometryTimeoutAndStateOnly_FreezesWheelSpeeds) {
+  auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
+  auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{
+      "ODOM 0.0 0.0 0.0 1.0 0.0 24.0\n",
+      "ODOM 0.1 0.0 0.0 1.0 0.0 24.0\n",
+      "STATE running 24.0\n",
+      "STATE running 24.0\n",
+      "ODOM 0.5 0.0 0.0 1.0 0.0 24.0\n",
+      "ODOM 0.6 0.0 0.0 1.0 0.0 24.0\n",
+  });
+  ChassisSystemAdapterConfig config;
+  config.odom_timeout_ms = 500;
+  config.odom_fault_timeout_ms = 2000;
+  ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+  ASSERT_TRUE(adapter.Open(nullptr));
+
+  ChassisSystemState state;
+  std::string error;
+
+  // First valid odom establishes time baseline without integrating prior gap.
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_FALSE(state.odom_integrable);
+  EXPECT_EQ(state.odom_packet_sequence, 1U);
+
+  // Second valid odom within 500 ms is integrable.
+  now += std::chrono::milliseconds(100);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_TRUE(state.odom_integrable);
+  EXPECT_GT(state.wheel_speeds.rpm[0], 0.0);
+
+  // Exactly at 500 ms boundary is still valid.
+  now += std::chrono::milliseconds(500);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_FALSE(state.odom_timed_out);
+  EXPECT_GT(state.wheel_speeds.rpm[0], 0.0);
+
+  // Exceeding 500 ms with STATE-only packets must NOT renew odometry freshness.
+  now += std::chrono::milliseconds(100);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.connected);
+  EXPECT_FALSE(state.odom_valid);
+  EXPECT_TRUE(state.odom_timed_out);
+  EXPECT_FALSE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_integrable);
+  EXPECT_DOUBLE_EQ(state.linear_x_mps, 0.0);
+  EXPECT_DOUBLE_EQ(state.wheel_speeds.rpm[0], 0.0);
+  EXPECT_EQ(state.odom_packet_sequence, 2U);
+
+  // Transient outage (< 2000 ms) recovers automatically on next valid ODOM without backfilling gap.
+  now += std::chrono::milliseconds(400);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_FALSE(state.odom_timed_out);
+  EXPECT_FALSE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_integrable);  // Recovery frame resets baseline.
+
+  now += std::chrono::milliseconds(20);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_TRUE(state.odom_integrable);
+  EXPECT_GT(state.wheel_speeds.rpm[0], 0.0);
+}
+
+TEST(ChassisSystemAdapterTest, Read_GapBeforeFreshBatch_DoesNotBackfillOrBypassLatch) {
+  const std::string odom = "ODOM 1 0 0 1 0\n";
+  for (const int gap_ms : {500, 501, 2000, 2001}) {
+    SCOPED_TRACE(gap_ms);
+    auto now = std::chrono::steady_clock::time_point{};
+    auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{
+        "ODOM 0 0 0 1 0\n", odom + odom, odom, odom});
+    ChassisSystemAdapter adapter(std::move(backend), {}, [&now]() { return now; });
+    ASSERT_TRUE(adapter.Open(nullptr));
+    ChassisSystemState state;
+    ASSERT_TRUE(adapter.Read(0.02, &state, nullptr));
+
+    // No intervening read to set odom_timed_out before the new batch arrives.
+    now += std::chrono::milliseconds(gap_ms);
+    const bool ok = adapter.Read(gap_ms / 1000.0, &state, nullptr);
+    EXPECT_EQ(state.odom_integrable, gap_ms <= 500);
+    EXPECT_EQ(state.odom_fault_latched, gap_ms > 2000);
+    if (gap_ms > 2000) {
+      EXPECT_FALSE(ok);
+      EXPECT_FALSE(state.odom_valid);
+      EXPECT_EQ(state.odom_packet_sequence, 1U);
+      EXPECT_DOUBLE_EQ(state.x_m, 0.0);
+      EXPECT_DOUBLE_EQ(state.wheel_speeds.rpm[0], 0.0);
+      now += std::chrono::milliseconds(20);
+      EXPECT_FALSE(adapter.Read(0.02, &state, nullptr));
+      adapter.Reactivate();
+    } else {
+      EXPECT_TRUE(ok);
+      EXPECT_TRUE(state.odom_valid);
+      EXPECT_EQ(state.odom_packet_sequence, 3U);
+      EXPECT_DOUBLE_EQ(state.x_m, 1.0);
+    }
+    now += std::chrono::milliseconds(20);
+    ASSERT_TRUE(adapter.Read(0.02, &state, nullptr));
+    EXPECT_TRUE(state.odom_valid);
+    EXPECT_EQ(state.odom_integrable, gap_ms <= 2000);
+  }
+}
+
+TEST(ChassisSystemAdapterTest, Read_LateFirstPacket_RespectsStartupLatchPolicy) {
+  for (const bool latch : {false, true}) {
+    SCOPED_TRACE(latch);
+    auto now = std::chrono::steady_clock::time_point{};
+    auto backend = std::make_unique<ScriptedBackend>(
+        std::deque<std::string>{"ODOM 0 0 0 1 0\n"});
+    ChassisSystemAdapterConfig config;
+    config.latch_fault_before_first_odom = latch;
+    ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+    ASSERT_TRUE(adapter.Open(nullptr));
+    ChassisSystemState state;
+    now += std::chrono::milliseconds(2001);
+    EXPECT_EQ(adapter.Read(2.001, &state, nullptr), !latch);
+    EXPECT_EQ(state.odom_fault_latched, latch);
+    EXPECT_EQ(state.odom_valid, !latch);
+    EXPECT_FALSE(state.odom_integrable);
+  }
+}
+
+TEST(ChassisSystemAdapterTest, Read_PersistentOdometryLoss_LatchesFaultUntilReactivated) {
+  auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
+  auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{
+      "ODOM 0.0 0.0 0.0 1.0 0.0 24.0\n",
+      "",
+      "ODOM 1.0 0.0 0.0 1.0 0.0 24.0\n",
+      "ODOM 1.1 0.0 0.0 1.0 0.0 24.0\n",
+      "ODOM 1.2 0.0 0.0 1.0 0.0 24.0\n",
+  });
+  ChassisSystemAdapterConfig config;
+  config.odom_timeout_ms = 500;
+  config.odom_fault_timeout_ms = 2000;
+  ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+  ASSERT_TRUE(adapter.Open(nullptr));
+
+  ChassisSystemState state;
+  std::string error;
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+
+  // Exceed persistent loss threshold (> 2000 ms).
+  now += std::chrono::milliseconds(2001);
+  EXPECT_FALSE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_valid);
+  EXPECT_FALSE(state.odom_integrable);
+  EXPECT_DOUBLE_EQ(state.wheel_speeds.rpm[0], 0.0);
+
+  // Subsequent valid ODOM must NOT auto-recover while fault is latched.
+  now += std::chrono::milliseconds(20);
+  EXPECT_FALSE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_valid);
+  EXPECT_DOUBLE_EQ(state.wheel_speeds.rpm[0], 0.0);
+
+  // Explicit reactivation clears fault and allows recovery.
+  adapter.Reactivate();
+  now += std::chrono::milliseconds(20);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_FALSE(state.odom_fault_latched);
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_FALSE(state.odom_integrable);
+
+  now += std::chrono::milliseconds(20);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_TRUE(state.odom_integrable);
+  EXPECT_GT(state.wheel_speeds.rpm[0], 0.0);
+}
+
+TEST(ChassisSystemAdapterTest, Read_StartupWithoutFirstFrame_LatchesFaultAfterGrace) {
+  auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
+  auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{"", ""});
+  ChassisSystemAdapterConfig config;
+  config.odom_timeout_ms = 500;
+  config.odom_fault_timeout_ms = 2000;
+  ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+  ASSERT_TRUE(adapter.Open(nullptr));
+
+  ChassisSystemState state;
+  std::string error;
+  now += std::chrono::milliseconds(600);
+  adapter.Read(0.02, &state, &error);
+  EXPECT_FALSE(state.odom_valid);
+  EXPECT_TRUE(state.odom_timed_out);
+  EXPECT_FALSE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_integrable);
+
+  now += std::chrono::milliseconds(1500);
+  EXPECT_FALSE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_fault_latched);
+  EXPECT_FALSE(state.odom_integrable);
+}
+
+TEST(ChassisSystemAdapterTest, Read_DriverModeWaitsForFirstFrameWithoutLatchingThenLatchesOnLoss) {
+  auto now = std::chrono::steady_clock::time_point(std::chrono::milliseconds(1000));
+  auto backend = std::make_unique<ScriptedBackend>(std::deque<std::string>{
+      "",
+      "ODOM 0.0 0.0 0.0 1.0 0.0 24.0\n",
+      "ODOM 0.02 0.0 0.0 1.0 0.0 24.0\n",
+      "",
+  });
+  ChassisSystemAdapterConfig config;
+  config.odom_timeout_ms = 500;
+  config.odom_fault_timeout_ms = 2000;
+  config.latch_fault_before_first_odom = false;
+  ChassisSystemAdapter adapter(std::move(backend), config, [&now]() { return now; });
+  ASSERT_TRUE(adapter.Open(nullptr));
+
+  ChassisSystemState state;
+  std::string error;
+  // Waiting > 2000 ms before first ODOM freezes output without latching fault.
+  now += std::chrono::milliseconds(3000);
+  adapter.Read(0.02, &state, &error);
+  EXPECT_FALSE(state.odom_valid);
+  EXPECT_FALSE(state.odom_integrable);
+  EXPECT_FALSE(state.odom_fault_latched);
+
+  // First ODOM establishes baseline and next ODOM integrates normally.
+  now += std::chrono::milliseconds(20);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_FALSE(state.odom_integrable);
+  now += std::chrono::milliseconds(20);
+  ASSERT_TRUE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_valid);
+  EXPECT_TRUE(state.odom_integrable);
+
+  // Persistent loss AFTER receiving ODOM still latches fault.
+  now += std::chrono::milliseconds(2001);
+  EXPECT_FALSE(adapter.Read(0.02, &state, &error));
+  EXPECT_TRUE(state.odom_fault_latched);
+}
+
 }  // namespace robot_hardware

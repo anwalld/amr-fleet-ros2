@@ -99,6 +99,8 @@ struct StationOrderBatchCancelRequest {
   bool cancel_active = false;
   bool mission_active = false;
   std::string active_mission_id;
+  std::string active_batch_id;
+  bool active_ownership_ambiguous = false;
 };
 
 struct StationOrderBatchCancelDecision {
@@ -190,10 +192,17 @@ QueuedMissionStartDecision DecideQueuedMissionStart(
     const QueuedMissionStartRequest& request);
 bool MissionBelongsToWorkflowOrder(
     const std::string& mission_id, const std::string& order_id);
+bool MissionBelongsToWorkflowOrder(
+    const MissionProfile& profile, const std::string& order_id);
 bool MissionBelongsToStationOrderBatch(
     const std::string& mission_id, const std::string& batch_id);
+bool MissionBelongsToStationOrderBatch(
+    const MissionProfile& profile, const std::string& batch_id);
+void ResolveLegacyMissionOwnership(MissionProfile* profile);
 std::optional<std::string> PausedWorkflowForMission(
     const std::string& mission_id, const std::unordered_set<std::string>& paused_order_ids);
+std::optional<std::string> PausedWorkflowForMission(
+    const MissionProfile& profile, const std::unordered_set<std::string>& paused_order_ids);
 std::vector<std::string> QueuedWorkflowMissionIds(
     const std::vector<QueuedMission>& queue, const std::string& order_id);
 std::size_t RemoveQueuedWorkflowMissions(

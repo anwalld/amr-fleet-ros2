@@ -34,6 +34,8 @@ class ChassisHardwareInterface final : public hardware_interface::SystemInterfac
   hardware_interface::return_type write(
       const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
+  void SetAdapterForTesting(std::unique_ptr<ChassisSystemAdapter> adapter);
+
  private:
   bool LoadParameters();
   bool ValidateJoints() const;

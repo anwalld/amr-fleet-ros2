@@ -16,6 +16,24 @@ std::string TrimCarriageReturn(std::string line) {
   return line;
 }
 
+bool ParseOptionalFiniteDouble(std::istringstream& in, std::optional<double>* out) {
+  in >> std::ws;
+  if (in.eof()) {
+    *out = std::nullopt;
+    return true;
+  }
+  double value = 0.0;
+  if (!(in >> value) || !std::isfinite(value)) {
+    return false;
+  }
+  in >> std::ws;
+  if (!in.eof()) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
 void AppendInt16(std::vector<uint8_t>* out, const int16_t value) {
   out->push_back(static_cast<uint8_t>((value >> 8) & 0xff));
   out->push_back(static_cast<uint8_t>(value & 0xff));
@@ -75,23 +93,23 @@ std::optional<ChassisCommand> ParseCommandLine(const std::string& raw_line) {
   std::istringstream in(line);
   std::string tag;
   ChassisCommand command;
-  if (!(in >> tag >> command.linear_x_mps) || tag != "CMD") {
+  if (!(in >> tag >> command.linear_x_mps) || tag != "CMD" ||
+      !std::isfinite(command.linear_x_mps)) {
     return std::nullopt;
   }
   double second = 0.0;
-  if (!(in >> second)) {
+  if (!(in >> second) || !std::isfinite(second)) {
     return std::nullopt;
   }
-  double third = 0.0;
-  if (in >> third) {
+  std::optional<double> third;
+  if (!ParseOptionalFiniteDouble(in, &third)) {
+    return std::nullopt;
+  }
+  if (third.has_value()) {
     command.linear_y_mps = second;
-    command.angular_z_radps = third;
+    command.angular_z_radps = *third;
   } else {
     command.angular_z_radps = second;
-  }
-  std::string trailing;
-  if (in >> trailing) {
-    return std::nullopt;
   }
   return command;
 }
@@ -107,12 +125,12 @@ std::optional<ChassisPacket> ParsePacketLine(const std::string& raw_line) {
           odometry.angular_z_radps)) {
       return std::nullopt;
     }
-    double battery = 0.0;
-    if (in >> battery) {
-      odometry.battery_voltage = battery;
+    if (!std::isfinite(odometry.x_m) || !std::isfinite(odometry.y_m) ||
+        !std::isfinite(odometry.yaw_rad) || !std::isfinite(odometry.linear_x_mps) ||
+        !std::isfinite(odometry.angular_z_radps)) {
+      return std::nullopt;
     }
-    std::string trailing;
-    if (in >> trailing) {
+    if (!ParseOptionalFiniteDouble(in, &odometry.battery_voltage)) {
       return std::nullopt;
     }
     ChassisPacket packet;
@@ -126,12 +144,7 @@ std::optional<ChassisPacket> ParsePacketLine(const std::string& raw_line) {
     if (!(in >> state.status)) {
       return std::nullopt;
     }
-    double battery = 0.0;
-    if (in >> battery) {
-      state.battery_voltage = battery;
-    }
-    std::string trailing;
-    if (in >> trailing) {
+    if (!ParseOptionalFiniteDouble(in, &state.battery_voltage)) {
       return std::nullopt;
     }
     ChassisPacket packet;
@@ -268,7 +281,11 @@ std::vector<ChassisPacket> MickBinaryPacketStream::DrainPackets() {
     const std::array<uint8_t, 2> magic{0xae, 0xea};
     const auto header = std::search(buffer_.begin(), buffer_.end(), magic.begin(), magic.end());
     if (header == buffer_.end()) {
-      buffer_.clear();
+      if (!buffer_.empty() && buffer_.back() == 0xae) {
+        buffer_.assign(1U, 0xae);
+      } else {
+        buffer_.clear();
+      }
       return packets;
     }
     buffer_.erase(buffer_.begin(), header);
